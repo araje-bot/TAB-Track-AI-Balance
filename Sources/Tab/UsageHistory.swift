@@ -36,6 +36,10 @@ struct DayUsage: Codable, Hashable {
     var model: String? = nil
     /// Sessions (conversations) in the logs that day.
     var logSessions: Int? = nil
+    /// The lowest % left seen this day, by limit: "long" (weekly, monthly or the app's only
+    /// limit) and "short" (5-hour session). What the main tank showed at its lowest point.
+    /// Optional, so history files saved before keep loading.
+    var lowest: [String: Double]? = nil
 
     var sessions: Int { sessionWindows.count }
     var isEstimated: Bool { estimated == true }
@@ -67,6 +71,33 @@ enum DayTier: Equatable {
 }
 
 extension DayUsage {
+    /// The lowest % left recorded this day for a limit, or nil with no reading. Days saved before
+    /// TAB kept balances still know their session's lowest point: 100 less its highest use.
+    func lowestLeft(_ m: DayMetric) -> Double? {
+        switch m {
+        case .limit: return lowest?["long"]
+        case .sessions:
+            if let v = lowest?["short"] { return v }
+            guard knowsPercent, let p = peakSession else { return nil }
+            return max(0, min(100, 100 - p))
+        }
+    }
+
+    /// What the day's tank in the calendar shows: its lowest % left, or full on a day TAB was
+    /// watching with no use at all. Nil when there is no reading: never shown full or empty.
+    func tankLeft(_ m: DayMetric) -> Double? {
+        if !isEstimated && isEmpty { return 100 }
+        return lowestLeft(m)
+    }
+
+    /// Keeps the lower of the saved and the new % left for a limit.
+    mutating func noteLowest(_ key: String, _ left: Double) {
+        let v = max(0, min(100, left))
+        var l = lowest ?? [:]
+        l[key] = min(l[key] ?? v, v)
+        lowest = l
+    }
+
     /// An even share of the limit per day: 100 / 7 for a weekly limit.
     var pace: Double { 100 / UsageHistory.windowDays(window) }
 
@@ -131,6 +162,8 @@ struct MonthSummary {
     var heaviest: (date: Date, used: Double)?
     /// Active days whose share of the limit is known (not estimated from tokens only).
     var knownDays = 0
+    /// The day with the least left, for the limit picked in the day card.
+    var lowestDay: (date: Date, left: Double)? = nil
 }
 
 @MainActor
@@ -193,6 +226,11 @@ final class UsageHistory: ObservableObject {
             if s.percentLeft <= 0.5 { day.hitLimit = true }
         }
         if long.percentLeft <= 0.5 { day.hitLimit = true }
+        // The day's lowest balance per limit, skipping limits whose reset already passed.
+        if !long.isReset { day.noteLowest("long", long.percentLeft) }
+        if let s = limits.first(where: { $0.kind == .short }), !s.isReset, !s.isEstimate {
+            day.noteLowest("short", s.percentLeft)
+        }
         day.window = long.label
         h.days[key] = day
         h.last = HistoryMark(at: at, account: account, label: long.label, used: used, resetsAt: long.resetsAt)
@@ -259,15 +297,19 @@ final class UsageHistory: ObservableObject {
             .filter { $0 >= first }
     }
 
-    func summary(_ id: String, month: Date) -> MonthSummary {
+    func summary(_ id: String, month: Date, metric: DayMetric = .limit) -> MonthSummary {
         let cal = Calendar.current
         let start = Self.monthStart(month)
         guard let range = cal.range(of: .day, in: .month, for: start) else { return MonthSummary(activeDays: 0, averageDay: 0, heaviest: nil) }
         var active = 0, known = 0, total = 0.0
         var heaviest: (Date, Double)? = nil
         var heaviestTokens: (Date, Double)? = nil
+        var lowestDay: (date: Date, left: Double)? = nil
         for d in range {
-            guard let date = cal.date(byAdding: .day, value: d - 1, to: start), let u = day(id, date), !u.isEmpty else { continue }
+            guard let date = cal.date(byAdding: .day, value: d - 1, to: start), let u = day(id, date) else { continue }
+            // A tie goes to the later day, the one people remember.
+            if let left = u.tankLeft(metric), lowestDay == nil || left <= lowestDay!.left { lowestDay = (date, left) }
+            guard !u.isEmpty else { continue }
             active += 1
             if let t = u.tokens?.weighted, heaviestTokens == nil || t >= heaviestTokens!.1 { heaviestTokens = (date, t) }
             // Days estimated from tokens only have no share of the limit: they count as active, but
@@ -281,7 +323,7 @@ final class UsageHistory: ObservableObject {
         // A month of estimated days only: its heaviest day by tokens.
         let top = heaviest.map { (date: $0.0, used: $0.1) } ?? heaviestTokens.map { (date: $0.0, used: 0) }
         return MonthSummary(activeDays: active, averageDay: known > 0 ? total / Double(known) : 0,
-                            heaviest: top, knownDays: known)
+                            heaviest: top, knownDays: known, lowestDay: lowestDay)
     }
 
     /// Use of the long limit in the last `weeks` 7-day blocks ending today, newest first. A block
@@ -490,12 +532,21 @@ extension UsageHistory {
         let cal = Calendar.current
         var h = AppHistory()
         let today = cal.startOfDay(for: now)
-        for (i, t) in tiers.reversed().enumerated() {
-            guard t > 0, let d = cal.date(byAdding: .day, value: -i, to: today) else { continue }
+        // The weekly balance, oldest day first: it resets every 7 days, so each day's lowest point
+        // is what was left at its end. A day with no use was still watched (TAB was running).
+        var spent = 0.0
+        for (j, t) in tiers.enumerated() {
+            let i = tiers.count - 1 - j
+            guard let d = cal.date(byAdding: .day, value: -i, to: today) else { continue }
+            if j % 7 == 0 { spent = 0 }
+            spent += points[t]
             let peak = min(100, Double(t) * peakPerTier)
-            h.days[Self.key(d)] = DayUsage(used: points[t], peakSession: peak,
-                                           sessionWindows: Array(0..<max(1, t - 1)).map { i * 1440 + $0 * 300 },
-                                           hitLimit: false, window: "Week")
+            var day = DayUsage(used: points[t], peakSession: t > 0 ? peak : nil,
+                               sessionWindows: t > 0 ? Array(0..<max(1, t - 1)).map { i * 1440 + $0 * 300 } : [],
+                               hitLimit: false, window: "Week")
+            day.noteLowest("long", 100 - spent)
+            day.noteLowest("short", 100 - (t > 0 ? peak : 0))
+            h.days[Self.key(d)] = day
         }
         h.since = cal.date(byAdding: .day, value: -(tiers.count - 1), to: today)
         h.reportedPlan = id == "claude" ? "default_claude_max_5x" : "plus"

@@ -7,24 +7,10 @@ import AppKit
 // Built only from TAB's own pieces (Card, LiquidDot, WaveShape, BubbleShape, iconButton, MenuAnchor,
 // ActionItem, Palette, Pill, Motion), in system text styles, so it follows Light and Dark Mode.
 
-/// The water colors of a day, the same three as the usage circles and the menu bar pill.
+/// A "% left" in its tank's color, readable on TAB's cards (amber and red use the text shades).
 enum HistoryColor {
-    static func liquid(_ t: DayTier) -> Color {
-        switch t {
-        case .light: return Pill.blueLiquid
-        case .moderate: return Pill.amberLiquid
-        case .heavy: return Pill.redLiquid
-        case .none: return .clear
-        }
-    }
-    /// Numbers in a day's color, readable on TAB's cards (amber and red use the text shades).
-    static func text(_ t: DayTier) -> Color {
-        switch t {
-        case .light: return Pill.blueLiquid
-        case .moderate: return Palette.amberText
-        case .heavy: return Palette.redText
-        case .none: return .primary
-        }
+    static func text(_ l: Level) -> Color {
+        l == .ok ? Pill.blueLiquid : Palette.text(l)
     }
 }
 
@@ -142,14 +128,16 @@ struct UsageHistoryPage: View {
                               openPlans: { withAnimation(Motion.morph) { showingPlans = true } })
             }
 
-            UsageCalendar(history: history, app: app, appName: store.name(app),
-                          planName: advice.current?.name, month: $month, selected: $selected,
+            // The calendar shows the limit picked in the day card's menu.
+            let shown: DayMetric = Self.hasSessions(store, history, app) ? metric : .limit
+            UsageCalendar(store: store, history: history, app: app, appName: store.name(app),
+                          metric: shown, month: $month, selected: $selected,
                           hovered: $hovered, now: now)
 
             SelectedDayCard(store: store, history: history, app: app, date: selected, now: now,
                             hasSessions: Self.hasSessions(store, history, app), metric: $metric)
 
-            ThisMonthCard(store: store, history: history, app: app, month: month, now: now)
+            ThisMonthCard(store: store, history: history, app: app, month: month, metric: shown, now: now)
         }
         .background(HeightReader(height: $cardsHeight))
     }
@@ -176,29 +164,19 @@ private struct HeightReader: View {
 
 // MARK: App switcher
 
-/// One chip per app, then a note that apps are never added together (AK, 2026-12-08: "all apps"
-/// in one calendar was misleading, since each plan has its own limits).
+/// One chip per app. Apps are never added together: each plan has its own limits.
 struct AppSwitcher: View {
     @ObservedObject var store: Store
     let apps: [String]
     @Binding var selection: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        Group {
             if apps.count > 3 {
                 ScrollView(.horizontal, showsIndicators: false) { chips }
             } else {
                 chips
             }
-            Label {
-                Text("One app at a time. Each AI has its own plan and limits, so TAB never adds them together.")
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "info.circle")
-            }
-            .font(.subheadline)
-            .foregroundStyle(Palette.subtitle)
-            .padding(.leading, 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -347,10 +325,12 @@ private struct DayAnchorKey: PreferenceKey {
 }
 
 struct UsageCalendar: View {
+    @ObservedObject var store: Store
     @ObservedObject var history: UsageHistory
     let app: String
     let appName: String
-    var planName: String?
+    /// The limit picked in the day card: the weekly (or only) limit, or the 5-hour session.
+    var metric: DayMetric = .limit
     @Binding var month: Date
     @Binding var selected: Date
     @Binding var hovered: Date?
@@ -476,15 +456,15 @@ struct UsageCalendar: View {
         .transition(.opacity)
     }
 
-    /// A typical active day's tokens, for days estimated from Claude Code's logs (v5.1).
-    private var typical: Double? { history.typicalTokens(app) }
+    /// The day's tank: its lowest % left for the picked limit, nil with no reading.
+    private func left(_ d: Date) -> Double? { history.day(app, d)?.tankLeft(metric) }
 
     private func dayButton(_ d: Date) -> some View {
         let today = cal.isDate(d, inSameDayAs: now)
         let future = !today && d > now
-        let u = future ? nil : history.day(app, d)
+        let l = future ? nil : left(d)
         return Button { withAnimation(Motion.standard) { selected = d } } label: {
-            DayCell(day: cal.component(.day, from: d), usage: u, typical: typical, isToday: today,
+            DayCell(day: cal.component(.day, from: d), left: l, level: store.level(l), isToday: today,
                     isSelected: cal.isDate(d, inSameDayAs: selected), isFuture: future,
                     isHovered: hovered.map { cal.isDate($0, inSameDayAs: d) } ?? false)
         }
@@ -494,20 +474,20 @@ struct UsageCalendar: View {
         .onHover { inside in
             if inside { hovered = d } else if let h = hovered, cal.isDate(h, inSameDayAs: d) { hovered = nil }
         }
-        .accessibilityLabel(Self.spoken(d, u, appName: appName, typical: typical))
+        .accessibilityLabel(Self.spoken(d, l))
     }
 
     /// The hover tooltip: above the day, its arrow pointing at it, kept inside the card. On the
     /// top row there is no room above, so it opens below the day instead, its arrow pointing up.
     @ViewBuilder private func tooltip(_ anchors: [String: Anchor<CGRect>]) -> some View {
         GeometryReader { g in
-            if let h = hovered, let a = anchors[UsageHistory.key(h)], let u = history.day(app, h), !u.isEmpty {
+            if let h = hovered, let a = anchors[UsageHistory.key(h)], let l = left(h) {
                 let r = g[a]
                 let w = DayTooltip.width
                 // The card's padding is 12; the tooltip may overhang the content by 6.
                 let x = min(max(r.midX - w / 2, -6), g.size.width - w + 6)
                 let below = r.minY < DayTooltip.height + 2
-                DayTooltip(date: h, usage: u, appName: appName, planName: planName, typical: typical, arrowX: r.midX - x, arrowUp: below)
+                DayTooltip(date: h, left: l, level: store.level(l), arrowX: r.midX - x, arrowUp: below)
                     .frame(height: below ? nil : max(r.minY - 1, 0), alignment: .bottom)
                     .offset(x: x, y: below ? r.maxY + 1 : 0)
                     .allowsHitTesting(false)
@@ -520,9 +500,9 @@ struct UsageCalendar: View {
 
     private var legend: some View {
         HStack(spacing: 14) {
-            legendItem(Pill.blueLiquid, "Light")
-            legendItem(Pill.amberLiquid, "Moderate")
-            legendItem(Pill.redLiquid, "Heavy")
+            legendItem(.ok, "Plenty")
+            legendItem(.low, "Low")
+            legendItem(.out, "Almost out")
             Spacer(minLength: 0)
             HStack(spacing: 5) {
                 Circle().strokeBorder(Color.accentColor, lineWidth: 1.5).frame(width: 9, height: 9)
@@ -531,12 +511,11 @@ struct UsageCalendar: View {
         }
         .font(.subheadline)
         .foregroundStyle(Palette.subtitle)
-        .help("Light: under ¾ of an even day's share of the limit. Moderate: up to 1½ times. Heavy: more, or a limit ran out.")
     }
 
-    private func legendItem(_ c: Color, _ t: String) -> some View {
+    private func legendItem(_ l: Level, _ t: String) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(c.opacity(0.85)).frame(width: 8, height: 8)
+            Circle().fill(Palette.water(l)).frame(width: 8, height: 8)
             Text(t)
         }
     }
@@ -547,50 +526,42 @@ struct UsageCalendar: View {
         return f.string(from: d)
     }
 
-    static func spoken(_ d: Date, _ u: DayUsage?, appName: String, typical: Double? = nil) -> String {
+    static func spoken(_ d: Date, _ left: Double?) -> String {
         let f = DateFormatter()
         f.setLocalizedDateFormatFromTemplate("EEEEMMMMd")
         let day = f.string(from: d)
-        guard let u, !u.isEmpty else { return "\(day), no use" }
-        let tier: String
-        switch u.tier(typical: typical) { case .light: tier = "light"; case .moderate: tier = "moderate"; case .heavy: tier = "heavy"; case .none: tier = "no" }
-        if u.isEstimated {
-            let amount = u.knowsPercent ? "about \(Int(u.used.rounded())) percent of your \(appName) plan"
-                                         : "about \(TokenFormat.spoken(u.tokens?.total ?? 0)) tokens"
-            return "\(day), \(tier) use, \(amount), estimated from local logs"
-        }
-        return "\(day), \(tier) use, \(Int(u.used.rounded())) percent of your \(appName) plan"
+        guard let left else { return "\(day), no reading" }
+        return "\(day), \(Int(left.rounded())) percent left"
     }
 }
 
-/// One day: a round tank with water up to how much was used, in blue, yellow or red.
+/// One day: the main tank at its lowest point that day, for the picked limit. Full and blue is
+/// plenty left; it drains as the balance drops and turns yellow, then red, like the usage tiles.
 struct DayCell: View {
     static let size: CGFloat = 37
     let day: Int
-    let usage: DayUsage?
-    /// A typical day's tokens, for days estimated from tokens only.
-    var typical: Double? = nil
+    /// The day's lowest % left. Nil: no reading (before TAB, or nothing recorded).
+    let left: Double?
+    var level: Level = .ok
     var isToday = false
     var isSelected = false
     var isFuture = false
     var isHovered = false
 
     var body: some View {
-        let tier = usage?.tier(typical: typical) ?? .none
-        let level = usage?.fill(typical: typical) ?? 0
-        let c = HistoryColor.liquid(tier)
         ZStack {
-            Circle().fill(Color.primary.opacity(isFuture ? 0.025 : 0.05))
-            if tier != .none {
-                Circle().fill(c.opacity(0.1))
-                // A still back crest and the water, like the usage circles (no flow: 42 of them).
-                WaveShape(level: min(1, level + 0.05), phase: 1.2, amplitude: 1.3).fill(c.opacity(0.28))
-                WaveShape(level: level, phase: 0, amplitude: 1.3).fill(c.opacity(tier == .moderate ? 0.7 : 0.62))
+            if isFuture {
+                Circle().fill(Color.primary.opacity(0.05))
+            } else if let left {
+                // The same tank as the usage tiles, held still (42 moving circles would be heavy).
+                TankFill(pct: left, liquid: Palette.water(level), size: Self.size)
+            } else {
+                Circle().strokeBorder(Color.primary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
             Text("\(day)")
-                .font(.system(size: 12, weight: isToday || isSelected ? .semibold : .medium))
+                .font(.system(size: 13, weight: .bold))
                 .monospacedDigit()
-                .foregroundStyle(Color.primary.opacity(isFuture ? 0.28 : 0.9))
+                .foregroundStyle(numberColor)
         }
         .clipShape(Circle())
         .overlay { ring }
@@ -598,42 +569,41 @@ struct DayCell: View {
         .contentShape(Circle())
     }
 
+    private var numberColor: Color {
+        if isFuture { return Color.primary.opacity(0.28) }
+        return left == nil ? Color.primary.opacity(0.55) : .white
+    }
+
     @ViewBuilder private var ring: some View {
         if isSelected {
-            Circle().strokeBorder(Color.primary.opacity(0.95), lineWidth: 1.5)
+            Circle().strokeBorder(Color.primary.opacity(0.95), lineWidth: 2)
         } else if isToday {
-            Circle().strokeBorder(Color.accentColor, lineWidth: 1.5)
+            Circle().strokeBorder(Color.accentColor, lineWidth: 2)
         } else if isHovered {
             Circle().strokeBorder(Color.primary.opacity(0.6), lineWidth: 1.5)
         }
     }
 }
 
-/// "Thu, Nov 19 · 12% of your Claude plan · Weekly limit · Max", on TAB's tip card.
+/// "Thu, Nov 19", then "75% left", on TAB's tip card.
 struct DayTooltip: View {
-    static let width: CGFloat = 196
+    static let width: CGFloat = 118
     /// About how tall it is with its arrow, to tell whether it fits above a day.
-    static let height: CGFloat = 76
+    static let height: CGFloat = 60
     let date: Date
-    let usage: DayUsage
-    let appName: String
-    var planName: String?
-    var typical: Double? = nil
+    let left: Double
+    var level: Level = .ok
     let arrowX: CGFloat
     var arrowUp = false
     private let arrow: CGFloat = 7
 
     var body: some View {
-        let t = usage.tier(typical: typical)
         VStack(alignment: .leading, spacing: 3) {
             Text(Self.title(date)).font(.subheadline.weight(.medium)).foregroundStyle(Palette.subtitle)
-            HStack(spacing: 5) {
-                Circle().fill(HistoryColor.liquid(t)).frame(width: 7, height: 7)
-                Text(percent).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(HistoryColor.text(t))
-                Text(usage.knowsPercent ? "of your \(appName) plan" : "tokens").font(.callout).lineLimit(1)
-            }
-            Text(limitLine).font(.subheadline).foregroundStyle(Palette.faint)
+            Text("\(Int(left.rounded()))% left").font(.body.weight(.semibold)).monospacedDigit()
+                .foregroundStyle(HistoryColor.text(level))
         }
+        .lineLimit(1)
         .padding(.horizontal, 10)
         .padding(.top, 8 + (arrowUp ? arrow : 0))
         .padding(.bottom, 8 + (arrowUp ? 0 : arrow))
@@ -646,21 +616,6 @@ struct DayTooltip: View {
                 .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private var percent: String {
-        // Estimated days say so with "≈"; Claude Code's logs give tokens, not a share of the plan.
-        if usage.isEstimated && !usage.knowsPercent { return "≈" + TokenFormat.short(usage.tokens?.total ?? 0) }
-        let prefix = usage.isEstimated ? "≈" : ""
-        if usage.used >= 0.5 { return prefix + "\(Int(usage.used.rounded()))%" }
-        return usage.hitLimit ? "Ran out" : "<1%"
-    }
-
-    private var limitLine: String {
-        if usage.isEstimated { return "Estimated from local logs" }
-        let w: String
-        switch usage.window { case "Month": w = "Monthly"; case "Day": w = "Daily"; default: w = "Weekly" }
-        return w + " limit" + (planName.map { " · \($0)" } ?? "")
     }
 
     static func title(_ d: Date) -> String {
@@ -724,20 +679,10 @@ struct SelectedDayCard: View {
         switch u?.window ?? "Week" { case "Month": return "Monthly limit"; case "Day": return "Daily limit"; default: return "Weekly limit" }
     }
 
+    /// "96% left": the day's lowest point for the picked limit, as in the calendar.
     private func value(_ u: DayUsage?) -> String {
-        guard let u, !u.isEmpty else { return "—" }
-        // An estimated day: the share of the limit only when the logs had it (Codex), else "—".
-        if u.isEstimated {
-            guard u.knowsPercent else { return "—" }
-            switch metric {
-            case .limit: return u.used >= 0.5 ? "≈\(Int(u.used.rounded()))%" : "<1%"
-            case .sessions: return u.peakSession.map { "≈\(Int($0.rounded()))%" } ?? "—"
-            }
-        }
-        switch metric {
-        case .limit: return u.used >= 0.5 ? "\(Int(u.used.rounded()))%" : "<1%"
-        case .sessions: return u.peakSession.map { "\(Int($0.rounded()))%" } ?? "—"
-        }
+        guard let left = u?.tankLeft(metric) else { return "—" }
+        return (u?.isEstimated == true ? "≈" : "") + "\(Int(left.rounded()))% left"
     }
 
     private func subtitle(_ u: DayUsage?) -> String? {
@@ -773,10 +718,11 @@ struct ThisMonthCard: View {
     @ObservedObject var history: UsageHistory
     let app: String
     let month: Date
+    var metric: DayMetric = .limit
     var now: Date = Date()
 
     var body: some View {
-        let s = history.summary(app, month: month)
+        let s = history.summary(app, month: month, metric: metric)
         let isThisMonth = Calendar.current.isDate(month, equalTo: now, toGranularity: .month)
         Card {
             VStack(alignment: .leading, spacing: 10) {
@@ -788,8 +734,8 @@ struct ThisMonthCard: View {
                 HStack(spacing: 8) {
                     StatTile(value: "\(s.activeDays)", label: "active days")
                     // Days estimated from tokens only have no share of the limit, so they aren't averaged.
-                    StatTile(value: s.knownDays > 0 ? "\(Int(s.averageDay.rounded()))%" : "—", label: "avg. day")
-                    StatTile(value: s.heaviest.map { Self.short($0.date) } ?? "—", label: "heaviest day")
+                    StatTile(value: s.knownDays > 0 ? "\(Int(s.averageDay.rounded()))%" : "—", label: "used per day")
+                    StatTile(value: s.lowestDay.map { Self.short($0.date) } ?? "—", label: "lowest day")
                 }
             }
         }

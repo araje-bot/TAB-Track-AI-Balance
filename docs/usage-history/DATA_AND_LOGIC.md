@@ -26,28 +26,29 @@ TAB records every reading of the **account in use** (the one the pill and tiles 
 
 **Storage:** `~/Library/Application Support/<bundle id>/usage-history.json`. The bundle id keeps "TAB Dev" and TAB apart, as with their settings. The folder is `0700` and the file `0600`. Writes are atomic, 3 seconds after the last change.
 
-The file holds per app: days (`yyyy-MM-dd` → used, session peak, session windows, ran out, window label), the last reading mark, the first-seen date, and the reported and chosen plan. **No emails, no tokens, no prompts.**
+The file holds per app: days (`yyyy-MM-dd` → used, session peak, session windows, ran out, window label, lowest % left per limit), the last reading mark, the first-seen date, and the reported and chosen plan. **No emails, no tokens, no prompts.**
 
 **Removing an app in TAB deletes its history** (`Store.disconnect`). That follows TAB's rule that nothing stays behind unseen. Developer > Start fresh deletes the file.
 
 Previews, sample stores and the self-test use `UsageHistory(file: nil)`: memory only, never saved. `fillSample` refuses a history that has a file.
 
-## Day tiers (the colors)
+## Calendar days (the tanks)
 
-An even day is `100 / days in the window` percent of the limit: **14.3** for a weekly limit, about 3.3 for a monthly one, 100 for a daily one.
+A calendar day is the main tank at its lowest point that day, for the limit picked in the day card's menu ("Weekly limit" or "5-hour sessions").
 
-| Tier | Rule | Color |
-|---|---|---|
-| Light | used < 0.75 × even day | blue `Pill.blueLiquid` |
-| Moderate | used < 1.5 × even day | amber `Pill.amberLiquid` |
-| Heavy | anything more, or a limit ran out | red `Pill.redLiquid` |
+- **Saved:** every reading lowers `lowest["long"]` (weekly, monthly or only limit) and `lowest["short"]` (5-hour session) for its day. Estimates and limits whose reset already passed are skipped.
+- **Drawn:** with `TankFill`, the same view as the usage tiles and the menu bar pill. Water height is `TankFill.waterLevel(pct)` (never under 12%, like the tiles). Color is `Palette.water(store.level(pct))`, so it follows the person's alert levels (default yellow at 40% or less, red at 25% or less).
+- **A day TAB watched with no use** is a full tank.
+- **No reading** (before TAB, nothing recorded, or a day saved before TAB kept balances): a dashed empty circle. A balance is never invented. For "5-hour sessions", days saved before keep their session's lowest point as `100 − peakSession`.
+- **Tooltip:** "Thu, Nov 19", then "75% left". **Selected day:** "96% left".
 
-The water height is `min(1, max(0.12, used / (1.75 × even day)))`, or full when a limit ran out. The tooltip shows `used` as "12% of your Claude plan" (that is, 12% of the weekly limit).
+`DayUsage.tier` and `fill` (light, moderate, heavy) still exist for the past-activity import's checks but no longer color the calendar.
 
 ## Month numbers ("This month")
 
 - **Active days:** days with any use.
-- **Avg. day:** the mean `used` over active days.
+- **Used per day:** the mean `used` over active days.
+- **Lowest day:** the day with the least left for the picked limit.
 - **Heaviest day:** the day with the most `used`.
 - **The month menu:** this month and the 5 before it, but never months before TAB first recorded the app.
 - **The arrows** stay inside that list.

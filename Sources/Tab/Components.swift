@@ -202,15 +202,8 @@ struct LiquidDot: View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !flowing || reduceMotion)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             ZStack {
-                Circle().fill(Pill.ink)
-                if tintedTank { Circle().fill(liquid.opacity(empty ? 0.14 : 0.22)) }
-                let surface = WaveShape(level: level, phase: t * 2.3, amplitude: size * 0.06)
-                if !empty {
-                    // Two waves moving at different speeds read as real flowing water:
-                    // a lighter crest behind the main surface.
-                    WaveShape(level: level + 0.04, phase: t * 1.7 + 1.2, amplitude: size * 0.055).fill(backWave ?? liquid.opacity(0.45))
-                    surface.fill(liquid)
-                }
+                TankFill(pct: pct, liquid: liquid, size: size, time: t, empty: empty, tinted: tintedTank, backWave: backWave)
+                let surface = TankFill.surface(pct: pct, size: size, time: t)
                 GlyphView(glyph: glyph, symbol: symbol, size: size * glyphScale, color: .white)
                     .shadow(color: .black.opacity(logoOnWater == nil ? 0.25 : 0), radius: size * 0.02)
                 if let ink = logoOnWater, !empty {
@@ -226,8 +219,47 @@ struct LiquidDot: View {
         .frame(width: size, height: size)
         .animation(Motion.standard, value: pct)
     }
+}
 
-    private var level: Double { max(0.12, min(1, pct / 100)) }
+/// The inside of every tank: the dark base, the tint above the water, a back wave and the water.
+/// The usage tiles, the menu bar pill and the usage history calendar all draw this one view,
+/// so their colors and water heights can't drift apart.
+struct TankFill: View {
+    /// % left, 0...100.
+    let pct: Double
+    let liquid: Color
+    let size: CGFloat
+    /// Moves the waves. 0 draws them still (the calendar's days).
+    var time: Double = 0
+    /// No number: the base and tint only.
+    var empty = false
+    /// Tints the part above the water with the water color, so the circle shows on any background.
+    var tinted = true
+    /// The crest behind the water. Nil uses the water color at 45%.
+    var backWave: Color? = nil
+
+    /// How high the water stands (0...1). Never under 12%, so a little water always shows.
+    static func waterLevel(_ pct: Double) -> Double { max(0.12, min(1, pct / 100)) }
+
+    static func surface(pct: Double, size: CGFloat, time: Double) -> WaveShape {
+        WaveShape(level: waterLevel(pct), phase: time * 2.3, amplitude: size * 0.06)
+    }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(Pill.ink)
+            if tinted { Circle().fill(liquid.opacity(empty ? 0.14 : 0.22)) }
+            if !empty {
+                // Two waves moving at different speeds read as real flowing water:
+                // a lighter crest behind the main surface.
+                WaveShape(level: Self.waterLevel(pct) + 0.04, phase: time * 1.7 + 1.2, amplitude: size * 0.055)
+                    .fill(backWave ?? liquid.opacity(0.45))
+                Self.surface(pct: pct, size: size, time: time).fill(liquid)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+    }
 }
 
 /// Motion used across TAB: Apple's smooth spring (no bounce, natural slow-down).

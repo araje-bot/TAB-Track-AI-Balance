@@ -665,6 +665,41 @@ enum SelfTest {
               UsageHistory.defaultFile.path.hasSuffix("Library/Application Support/\(Bundle.main.bundleIdentifier ?? "TAB")/usage-history.json"))
         check("History: day keys follow the local calendar", UsageHistory.key(noon) == "2030-01-08")
 
+        // The calendar's tanks: each day's lowest balance per limit (estimates and older readings ignored).
+        check("History: a day keeps its lowest weekly balance", near(h.day("claude", noon)?.lowestLeft(.limit), 84))
+        check("History: a day keeps its lowest session balance", near(s.day("claude", noon)?.lowestLeft(.sessions), 0.4)
+              && near(s.day("claude", noon)?.lowestLeft(.limit), 87))
+        check("History: a watched day with no use is a full tank", DayUsage().tankLeft(.limit) == 100 && DayUsage().tankLeft(.sessions) == 100)
+        check("History: a day with use but no saved balance has no reading",
+              DayUsage(used: 4).tankLeft(.limit) == nil
+              && DayUsage(estimated: true, tokens: TokenCounts(input: 50)).tankLeft(.limit) == nil
+              && DayUsage(estimated: true, tokens: TokenCounts(input: 50)).tankLeft(.sessions) == nil)
+        check("History: older days' session peak gives their lowest session balance",
+              near(DayUsage(used: 4, peakSession: 30).tankLeft(.sessions), 70))
+        let oldJSON = #"{"claude":{"days":{"2030-01-08":{"used":3,"peakSession":20,"sessionWindows":[],"hitLimit":false,"window":"Week"}}}}"#
+        check("History: files saved before balances keep loading", {
+            guard let a = try? JSONDecoder().decode([String: AppHistory].self, from: Data(oldJSON.utf8)),
+                  let d = a["claude"]?.days["2030-01-08"] else { return false }
+            return d.lowest == nil && d.lowestLeft(.limit) == nil && near(d.lowestLeft(.sessions), 80)
+        }())
+        let ms = UsageHistory(file: nil); ms.fillSample("claude")
+        check("History: This month finds the lowest day", ms.summary("claude", month: Date()).lowestDay != nil)
+
+        // A calendar day and a main tank at the same % left draw the same pixels: blue, yellow and red,
+        // in Light and Dark Mode. Sampled deep in the water and high in the tint above it, away
+        // from the logo and the day number.
+        for scheme in [ColorScheme.light, .dark] {
+            for pct in [80.0, 30.0, 20.0] {
+                let lvl = Store.level(pct, red: 25, yellow: 40)
+                let tile = LiquidDot(glyph: nil, symbol: "", pct: pct, liquid: Palette.water(lvl), size: DayCell.size,
+                                     flowing: false, glyphScale: 0.01, tintedTank: true)
+                let day = DayCell(day: 24, left: pct, level: lvl)
+                let a = pixels(tile.environment(\.colorScheme, scheme)), b = pixels(day.environment(\.colorScheme, scheme))
+                check("Calendar day matches the main tank at \(Int(pct))% (\(scheme == .dark ? "Dark" : "Light"))",
+                      a?.count == 2 && a == b)
+            }
+        }
+
         // Plans.
         check("Plans: Claude tiers map to Max and Ultra, a bare \"max\" asks",
               PlanCatalog.candidates(app: "claude", reported: "default_claude_max_5x").map(\.id) == ["claude.max"]
@@ -1203,6 +1238,21 @@ enum SelfTest {
         host.layoutSubtreeIfNeeded()
         let s = host.fittingSize
         return s.width > 10 && s.height > 10
+    }
+
+    /// Colors at two spots of a round tank: deep in the water and high in the tint above it.
+    private static func pixels<V: View>(_ v: V) -> [String]? {
+        let r = ImageRenderer(content: v)
+        r.scale = 2
+        guard let cg = r.cgImage else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        let w = rep.pixelsWide, hgt = rep.pixelsHigh
+        return [0.93, 0.08].compactMap { y in
+            rep.colorAt(x: w / 2, y: Int(Double(hgt) * y)).map { c in
+                let s = c.usingColorSpace(.sRGB) ?? c
+                return String(format: "%.3f %.3f %.3f %.3f", s.redComponent, s.greenComponent, s.blueComponent, s.alphaComponent)
+            }
+        }
     }
 
     private static func render<V: View>(_ v: V) -> Bool {

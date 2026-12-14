@@ -97,8 +97,6 @@ A back button (28pt circle, `chevron.left`, `iconButton()`), a 10pt gap, then **
 - **Selected chip:** fill white 14%, 1pt stroke white 20%, name semibold at full strength.
 - **Other chips:** fill white 5%, name medium at 55%, badge at 55% opacity.
 - **More than 3 apps:** the row scrolls sideways.
-- **Note below, 8pt under:** `info.circle` at 50%, then 11pt text at 50%, wrapping to 2 lines:
-  **"One app at a time. Each AI has its own plan and limits, so TAB never adds them together."**
 - **No "All apps" option. This is deliberate.**
 
 ### Plan check card
@@ -134,35 +132,24 @@ Card padding 12, **10pt** between its rows.
 - A 30-day month starting Sunday has 5 rows; some months have 6.
 
 **4. Day cell (`DayCell`, 37×37 circle):**
-- Base fill white 5% (future days 2.5%, number at 28%).
-- Days with use get a tank tint in the tier color at 10%, a back crest (water level + 0.05, tier color at 28%), and the water (tier color at 62%, amber at 70%).
+- The main tank at its lowest point that day (`TankFill`, shared with the usage tiles): base `#1C1C1E`, tint at 22%, back wave at 45%, solid water. Blue `#4FA3FF`, yellow `#FFB800`, red `#FF6165`, by the person's alert levels. Water height is the real % left (never under 12%, like the tiles).
 - The waves don't move: 42 moving waves would cost too much.
-- Wave amplitude 1.3pt. Number 12pt, centered, at 90%.
-- **Rings (1.5pt, inside):** selected day white 95%; today accent blue; hovered day white 60%. Selected wins over today.
+- Number SF Pro Bold 13, white. No reading: dashed empty circle, number at 55%. Future days: fill 5%, number at 28%.
+- **Rings (2pt, inside):** selected day white (black in Light Mode); today accent blue; hovered day 60% at 1.5pt. Selected wins over today.
 - Clicking a past day selects it. Future days are disabled.
 
-| Tier | Rule (share of the limit used that day, vs. an even day = 100/7 ≈ 14.3% of a weekly limit) | Color | Figma water |
-|---|---|---|---|
-| none | nothing used | none | 0% |
-| Light | under 0.75 of an even day | blue | 20–40% |
-| Moderate | 0.75 to 1.5 of an even day | amber | 62% |
-| Heavy | over 1.5 of an even day, **or a limit ran out** | red | 85–100% |
-
-The water height is `min(1, max(0.12, used / (1.75 × even day)))`. A day where a limit ran out is full.
-
-**5. Legend row:** "Light", "Moderate", "Heavy", each with an 8pt dot (85%) and a 5pt gap, 14pt between items. Then a spacer and "Today" with a 9pt accent ring. 11pt at 50%.
+**5. Legend row:** "Plenty", "Low", "Almost out", each with an 8pt dot in the water color and a 5pt gap, 14pt between items. Then a spacer and "Today" with a 9pt accent ring. 11pt at 50%.
 
 ### Hover tooltip (`DayTooltip`)
 Picture: `15-usage-history-claude-hovering-a-day.png`, component `day-tooltip-light-moderate-heavy.png`
 
-- **Shown when:** the pointer is over a day with use.
+- **Shown when:** the pointer is over a day with a reading.
 - **Position:** above the day, the arrow (14×7) pointing at its center, kept inside the card (it may overhang by 6pt).
-- **Card:** `Palette.tipFill`, radius 9, 0.5pt stroke at 12%, shadow black 35%, radius 16, y 6. Padding 8 top and bottom, 10 sides. 196pt wide.
+- **Card:** `Palette.tipFill`, radius 9, 0.5pt stroke at 12%, shadow black 35%, radius 16, y 6. Padding 8 top and bottom, 10 sides. 118pt wide.
 - **Line 1:** "Thu, Nov 19" (11 medium, subtitle).
-- **Line 2:** a 7pt dot in the tier color, then **"12%"** (semibold 13, tier color), then " of your Claude plan" (12).
-- **Line 3:** "Weekly limit · Max" (11, faint). The plan name is left out when unknown.
+- **Line 2:** **"75% left"** (semibold 13, blue, or the amber and red text colors).
 - The hovered day also gets the white 60% ring.
-- **Never shows** for empty or future days. No hit testing.
+- **Never shows** for days with no reading or future days. No hit testing.
 
 ### Selected day card
 - **Header:** "Tuesday, Nov 24" (semibold 13) on the left, the metric menu on the right (12, subtitle): **"Weekly limit"** or **"5-hour sessions"**. It is plain text when the app has no session limit.
@@ -170,8 +157,10 @@ Picture: `15-usage-history-claude-hovering-a-day.png`, component `day-tooltip-li
 
 | Metric | Value | Subtitle |
 |---|---|---|
-| Weekly limit | "4%", "<1%" or "—" | none, or "A limit ran out" |
-| 5-hour sessions | the highest session % that day | "3 sessions · highest point" |
+| Weekly limit | the day's lowest point, "96% left", or "—" | none, or "A limit ran out" |
+| 5-hour sessions | the day's lowest session point, "40% left" | "3 sessions · highest point" |
+
+The calendar follows this menu.
 
 When the day has no use, the subtitle reads "No use recorded" ("Nothing yet today" for today).
 
@@ -179,8 +168,8 @@ When the day has no use, the subtitle reads "No use recorded" ("Nothing yet toda
 - **Header:** "This month" (semibold 13), or the month name for past months. On the right, "Claude · November" (12, faint).
 - **Tiles:** three stat tiles, 8pt apart, each filling the width. Tile fill white 5%, radius 12, padding 8 top and bottom, 10 sides. Value in title3 semibold over the label (11, subtitle).
   - **"21" / "active days"**
-  - **"5%" / "avg. day"** (the average share on active days)
-  - **"Nov 19" / "heaviest day"**
+  - **"5%" / "used per day"** (the average share on active days)
+  - **"Nov 23" / "lowest day"** (the day with the least left)
 
 The sample numbers in Figma: Claude 21 / 5% / Nov 19, ChatGPT 25 / 11% / Nov 24.
 
