@@ -30,7 +30,7 @@ readonly ZIP_NAME="${APP_NAME}-${VERSION}.zip"
 # The build is kept in the repository at the version's tag, so no separate release page is needed.
 readonly ZIP_URL="https://raw.githubusercontent.com/${REPO}/v${VERSION}/dist/${ZIP_NAME}"
 # The SHA-256 of TAB-0.2.7.zip. make_dmg.sh --update-installer writes it here for each release.
-readonly ZIP_SHA256="978a550f316b300a66aca1e3ed68a638fa794433a952dcec600eb7f00bdbc0cb"
+readonly ZIP_SHA256="cec84e55db99d3ec2be0f2894c28afee1111847cd11ccd96cd546cd619240398"
 
 TMP=""
 UNPACKED=""
