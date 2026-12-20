@@ -36,7 +36,10 @@ extension Store {
     }
 
     /// Saves one account's reading and points the app's numbers at the account in use.
-    func setReading(_ id: String, account accountID: String, limits: [UsageLimit], at: Date, email: String?) {
+    /// `record: false` when several accounts are read at once: the caller records the diary once
+    /// they are all in, so the account in use doesn't flip back and forth in between.
+    func setReading(_ id: String, account accountID: String, limits: [UsageLimit], at: Date, email: String?,
+                    plan: String? = nil, record: Bool = true) {
         var snaps = accountSnapshots[id] ?? [:]
         snaps[accountID] = ProviderSnapshot(limits: limits, fetchedAt: at)
         accountSnapshots[id] = snaps
@@ -45,7 +48,17 @@ extension Store {
             list[i].email = e
             accounts[id] = list
         }
+        if let plan { accountPlans[id, default: [:]][accountID] = plan }
         useAccountInUse(id)
+        if record { recordHistory(id) }
+    }
+
+    /// Usage history (v5) follows the account in use, like the pill and the tiles. A reading it
+    /// already has is ignored, so calling this again is harmless.
+    func recordHistory(_ id: String) {
+        guard let a = accountInUse(id), let s = accountSnapshots[id]?[a.id] else { return }
+        history.record(id, account: a.id, limits: s.limits, at: s.fetchedAt)
+        history.notePlan(id, reported: accountPlans[id]?[a.id])
     }
 
     /// `snapshots[id]` always holds the account in use, so the pill, tiles and warnings follow it.
@@ -70,7 +83,8 @@ extension Store {
         let now = Date()
         for (accountID, r) in results {
             switch r {
-            case .success(let reading): setReading(id, account: accountID, limits: reading.limits, at: now, email: reading.email)
+            case .success(let reading):
+                setReading(id, account: accountID, limits: reading.limits, at: now, email: reading.email, plan: reading.plan, record: false)
             case .failure(let e):
                 if firstError == nil { firstError = e }
                 var errs = accountErrors[id] ?? [:]
@@ -78,6 +92,7 @@ extension Store {
                 accountErrors[id] = errs
             }
         }
+        recordHistory(id)
         if !results.contains(where: { if case .success = $0.1 { return true } else { return false } }), let e = firstError { throw e }
     }
 
@@ -154,7 +169,12 @@ extension Store {
             added = max(0, next.count - list.count)
             accounts[id] = next
             accountSnapshots[id] = [:]
-            for f in found { if let a = next.first(where: { $0.source == f.source }) { setReading(id, account: a.id, limits: f.reading.limits, at: Date(), email: f.reading.email) } }
+            for f in found {
+                if let a = next.first(where: { $0.source == f.source }) {
+                    setReading(id, account: a.id, limits: f.reading.limits, at: Date(), email: f.reading.email, plan: f.reading.plan, record: false)
+                }
+            }
+            recordHistory(id)
         } else {
             // Codex: other Codex sign-ins in the Keychain, one per Codex folder.
             for s in p.sources() where s != "auto" && !list.contains(where: { $0.source == s }) {
@@ -163,7 +183,7 @@ extension Store {
                 let a = Account(id: "codex-" + UUID().uuidString.prefix(8), email: e, source: s, order: list.count)
                 list.append(a)
                 accounts[id] = list
-                setReading(id, account: a.id, limits: r.limits, at: Date(), email: e)
+                setReading(id, account: a.id, limits: r.limits, at: Date(), email: e, plan: r.plan)
                 added += 1
             }
         }
@@ -201,7 +221,7 @@ extension Store {
             let a = Account(id: "codex-" + UUID().uuidString.prefix(8), email: r.email, source: source, order: list.count)
             list.append(a)
             accounts["codex"] = list
-            setReading("codex", account: a.id, limits: r.limits, at: Date(), email: r.email)
+            setReading("codex", account: a.id, limits: r.limits, at: Date(), email: r.email, plan: r.plan)
             updateAlerts()
             return nil
         } catch {

@@ -71,6 +71,15 @@ Or drag TAB from Applications to the Trash.
 
 TAB only asks for usage numbers. It does not save your prompts, chats, files or code, and it does not change the sign-ins other apps keep.
 
+## Usage history
+
+Click **Usage history** in TAB to see how much of each app's plan you used, day by day, in a small calendar. Each day is a little circle of water: blue for a light day, amber for a moderate one, red for a heavy one or a day you ran out. Hover a day to see its share of your plan.
+
+- **One app at a time.** Each AI has its own plan and limits, so TAB never adds them together.
+- **Built from TAB's own readings.** No service keeps a day-by-day history, so TAB writes down what it already sees each time it checks. It makes no extra calls. A day only counts once TAB has seen two readings, so the first day may look empty.
+- **Kept on this Mac, for 6 months.** The history holds numbers, dates and plan names only, never prompts, chats or emails. It lives in TAB's folder in Application Support. Removing an app in TAB deletes its history too.
+- **Plan check is an estimate.** After two weeks it compares your usual week with the other plans and may say a cheaper one would do, or that you keep running out. Prices are the ones listed by Anthropic and OpenAI. TAB never changes your plan: the button only opens the company's own page.
+
 ## Why macOS asks for your password
 
 <img src="docs/images/keychain.png" alt="The macOS box that asks to let TAB use a sign-in stored in your keychain, with Always Allow, Deny and Allow buttons" width="420">

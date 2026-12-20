@@ -123,6 +123,12 @@ struct SettingsView: View {
                     .secondaryButton()
                     .disabled(updates.state == .checking)
                 }
+                SettingRow("Past activity", subtitle: store.pastActivityLine) {
+                    Button { Task { await store.importPastActivity() } } label: { ButtonText("Import past activity") }
+                        .secondaryButton()
+                        .disabled(store.importingPastActivity || store.pastActivityApps.isEmpty)
+                        .help("Reads Claude Code and Codex logs on this Mac. Nothing is sent anywhere.")
+                }
                 SettingRow("Welcome screens", subtitle: "See the welcome tour again") {
                     // An icon button like the others in TAB, with a filled play symbol: "play the tour
                     // again" (AK). SF Symbols already centers the triangle optically; the extra 1pt

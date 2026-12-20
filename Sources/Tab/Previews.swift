@@ -101,6 +101,32 @@ private extension View {
         .previewDesk()
 }
 
+// MARK: Usage history (v5)
+
+#Preview("Usage history, Claude") {
+    UsageHistoryPage(store: Store.historyPreview(), back: {}, startApp: "claude", now: Store.figmaToday,
+                     selected: Calendar.current.date(byAdding: .day, value: -5, to: Store.figmaToday))
+        .frame(width: 340)
+        .glassPanel()
+        .previewDesk()
+}
+
+#Preview("Usage history, ChatGPT") {
+    UsageHistoryPage(store: Store.historyPreview(), back: {}, startApp: "codex", now: Store.figmaToday,
+                     selected: Calendar.current.date(byAdding: .day, value: -5, to: Store.figmaToday))
+        .frame(width: 340)
+        .glassPanel()
+        .previewDesk()
+}
+
+#Preview("Claude plans") {
+    let s = Store.historyPreview()
+    return PlansPage(store: s, history: s.history, app: "claude", now: Store.figmaToday, back: {})
+        .frame(width: 340)
+        .glassPanel()
+        .previewDesk()
+}
+
 // MARK: Settings
 
 #Preview("Settings") {

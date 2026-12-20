@@ -42,6 +42,27 @@ enum SelfTest {
         check("Codex 90% used = 10% left", abs((codex.last?.percentLeft ?? 0) - 10) < 0.01)
         check("Codex reset time computed", codex.first?.resetsAt != nil)
 
+        // The plan each service already reports (v5). Undocumented fields: odd values give nil.
+        let profileReply: [String: Any] = ["account": ["email": "maya@brightpixel.co", "has_claude_max": true] as [String: Any],
+                                           "organization": ["rate_limit_tier": "default_claude_max_20x", "organization_type": "claude_max"]]
+        let profile = ClaudeProvider.parseProfile(profileReply)
+        check("Claude profile gives the email and the rate limit tier", profile.email == "maya@brightpixel.co" && profile.plan == "default_claude_max_20x")
+        check("Claude profile falls back to the organization type, then the account flags",
+              ClaudeProvider.parseProfile(["organization": ["organization_type": "claude_pro"]]).plan == "claude_pro"
+              && ClaudeProvider.parseProfile(["account": ["has_claude_max": true]]).plan == "claude_max"
+              && ClaudeProvider.parseProfile(["account": ["has_claude_pro": true, "has_claude_max": false]]).plan == "claude_pro"
+              && ClaudeProvider.parseProfile(["organization": ["rate_limit_tier": 5]]).plan == nil
+              && ClaudeProvider.parseProfile(["organization": ["rate_limit_tier": "max <script>"]]).plan == nil
+              && ClaudeProvider.parseProfile([:]).plan == nil)
+        check("Claude Code's credential gives its plan",
+              ClaudeProvider.codePlan(["claudeAiOauth": ["accessToken": "x", "rateLimitTier": "default_claude_max_5x", "subscriptionType": "max"]]) == "default_claude_max_5x"
+              && ClaudeProvider.codePlan(["claudeAiOauth": ["subscriptionType": "pro"]]) == "pro"
+              && ClaudeProvider.codePlan(["claudeAiOauth": ["subscriptionType": NSNull()]]) == nil)
+        let whamReply: [String: Any] = ["plan_type": "prolite", "rate_limit": ["primary_window": ["used_percent": 3, "limit_window_seconds": 18000] as [String: Any]]]
+        check("ChatGPT usage reply gives plan_type", CodexProvider.plan(usage: whamReply) == "prolite"
+              && CodexProvider.plan(usage: ["plan_type": ["x": 1]]) == nil && CodexProvider.plan(usage: [:]) == nil)
+        check("ChatGPT id token gives chatgpt_plan_type",
+              CodexProvider.plan(claims: ["https://api.openai.com/auth": ["chatgpt_plan_type": "Plus"]]) == "plus" && CodexProvider.plan(claims: nil) == nil)
         let cursorReply: [String: Any] = ["totalPercentUsed": 30, "billingCycleEnd": "1893456000000"]
         let cursor = CursorProvider.parse(cursorReply)
         check("Cursor reply gives 70% left", abs((cursor?.first?.percentLeft ?? 0) - 70) < 0.01)
@@ -200,6 +221,8 @@ enum SelfTest {
         md.removePersistentDomain(forName: migrateSuite)
         check("Apps connected before v4 get one account each",
               migratedStore.accounts["claude"]?.count == 1 && migratedStore.accounts["codex"]?.first?.source == "auto")
+        historyChecks()
+        importChecks()
         check("Emails never reach the log",
               Diagnostics.clean("claude: maya.chen@gmail.com signed in, 200") == "claude: <email> signed in, 200"
               && !Diagnostics.clean("x maya@brightpixel.co").contains("@"))
@@ -215,6 +238,24 @@ enum SelfTest {
         // Every screen can be built and laid out without crashing.
         check("Popover lays out", fits(PopoverView(store: store, openSettings: {}, openConnect: { _, _ in })))
         check("Onboarding lays out", fits(OnboardingView(store: store, finish: {})))
+        // Usage history (v5) on a sample store: memory only, never the real diary.
+        let histStore = Store.historyPreview()
+        check("Usage history lays out", fits(UsageHistoryPage(store: histStore, back: {}, now: Store.figmaToday))
+              && fits(UsageHistoryPage(store: histStore, back: {}, startApp: "codex", now: Store.figmaToday)))
+        check("Plans page lays out", fits(PlansPage(store: histStore, history: histStore.history, app: "claude", back: {}))
+              && fits(PlansPage(store: histStore, history: histStore.history, app: "codex", back: {})))
+        check("The sample history store never saves", !histStore.history.savesToDisk)
+        let entryRow = NSHostingView(rootView: HStack {
+            Button {} label: { ButtonText("Usage history", systemImage: "calendar") }.secondaryButton()
+            Spacer(minLength: 8)
+            Button {} label: { ButtonText("Add app", systemImage: "plus") }.secondaryButton()
+        }.fixedSize()).fittingSize
+        check("Usage history and Add app fit one 308pt row", entryRow.width <= 308)
+        let noApps = Store.preview(apps: [:])
+        check("Removing an app removes its history", {
+            let st = Store.historyPreview(); st.disconnect("claude")
+            return st.history.apps["claude"] == nil && st.history.apps["codex"] != nil && noApps.connected.isEmpty
+        }())
         check("Settings lays out", fits(SettingsView(store: store)))
         check("Quick view lays out", fits(QuickView(store: store)))
         check("Connect sheet lays out", fits(ConnectSheet(store: store, app: AIApp(id: "claude", name: "Claude", category: "Chat", appURL: nil, supported: true, credentialFound: true, hint: "", source: "test"), done: {})))
@@ -532,6 +573,386 @@ enum SelfTest {
         return failures.isEmpty
     }
 
+    /// Usage history and Plan check (v5): every rule in docs/usage-history/DATA_AND_LOGIC.md that
+    /// can be checked without the network. Memory-only histories: nothing here writes the file.
+    private static func historyChecks() {
+        let cal = Calendar.current
+        let noon = cal.date(from: DateComponents(year: 2030, month: 1, day: 8, hour: 12))!
+        let weekEnd = noon.addingTimeInterval(3 * 86400)
+        let nextWeekEnd = cal.date(byAdding: .day, value: 7, to: weekEnd)!
+        func week(_ used: Double, resets: Date?, session: Double? = nil, sessionReset: Date? = nil) -> [UsageLimit] {
+            var l = [UsageLimit(kind: .long, label: "Week", percentLeft: 100 - used, resetsAt: resets)]
+            if let session { l.insert(UsageLimit(kind: .short, label: "5 hours", percentLeft: 100 - session, resetsAt: sessionReset), at: 0) }
+            return l
+        }
+        func near(_ a: Double?, _ b: Double) -> Bool { abs((a ?? -1) - b) < 0.01 }
+
+        let h = UsageHistory(file: nil)
+        h.record("claude", account: "a", limits: week(10, resets: weekEnd), at: noon)
+        check("History: the first reading is only a starting point", h.day("claude", noon)?.used == 0)
+        h.record("claude", account: "a", limits: week(16, resets: weekEnd), at: noon.addingTimeInterval(600))
+        check("History: use between two readings counts", near(h.day("claude", noon)?.used, 6))
+        h.record("claude", account: "a", limits: week(15.8, resets: weekEnd.addingTimeInterval(90)), at: noon.addingTimeInterval(1200))
+        check("History: a small dip is not counted as use", near(h.day("claude", noon)?.used, 6))
+        h.record("claude", account: "a", limits: week(30, resets: weekEnd), at: noon.addingTimeInterval(300))
+        check("History: a reading older than the last one is ignored", near(h.day("claude", noon)?.used, 6))
+        var est = week(40, resets: weekEnd); est[0].isEstimate = true
+        h.record("claude", account: "a", limits: est, at: noon.addingTimeInterval(1500))
+        check("History: estimates are ignored", near(h.day("claude", noon)?.used, 6))
+        let after = weekEnd.addingTimeInterval(600)
+        h.record("claude", account: "a", limits: week(3, resets: nextWeekEnd), at: after)
+        check("History: a new week counts what was used since it reset", near(h.day("claude", after)?.used, 3))
+        h.record("claude", account: "b", limits: week(50, resets: nextWeekEnd), at: after.addingTimeInterval(600))
+        check("History: switching accounts never counts the other account's total", near(h.day("claude", after)?.used, 3))
+        h.record("claude", account: "b", limits: week(52, resets: nextWeekEnd), at: after.addingTimeInterval(1200))
+        check("History: after a switch the new account counts from its own starting point", near(h.day("claude", after)?.used, 5))
+
+        // No reset times: a fall of more than 5 points is a new window; a smaller one is a correction.
+        let m = UsageHistory(file: nil)
+        func month(_ used: Double) -> [UsageLimit] { [UsageLimit(kind: .only, label: "Month", percentLeft: 100 - used, resetsAt: nil)] }
+        m.record("cursor", account: "auto", limits: month(40), at: noon)
+        m.record("cursor", account: "auto", limits: month(38), at: noon.addingTimeInterval(600))
+        m.record("cursor", account: "auto", limits: month(41), at: noon.addingTimeInterval(1200))
+        check("History: with no reset time a small dip is a correction", near(m.day("cursor", noon)?.used, 3))
+        m.record("cursor", account: "auto", limits: month(4), at: noon.addingTimeInterval(1800))
+        check("History: with no reset time a big fall starts a new window", near(m.day("cursor", noon)?.used, 7))
+        check("History: a monthly app's even day is about 3.3%", m.day("cursor", noon).map { abs($0.pace - 100 / 30.4) < 0.01 } == true
+              && DayUsage(used: 2, window: "Month").tier == .light && DayUsage(used: 4, window: "Month").tier == .moderate)
+
+        // Sessions: the highest point, windows counted by reset time (±2 minutes is one window), ran out.
+        let s = UsageHistory(file: nil)
+        let r1 = noon.addingTimeInterval(2 * 3600)
+        s.record("claude", account: "a", limits: week(10, resets: weekEnd, session: 20, sessionReset: r1), at: noon)
+        s.record("claude", account: "a", limits: week(11, resets: weekEnd, session: 35, sessionReset: r1.addingTimeInterval(60)), at: noon.addingTimeInterval(600))
+        s.record("claude", account: "a", limits: week(12, resets: weekEnd, session: 25, sessionReset: r1.addingTimeInterval(5 * 3600)), at: noon.addingTimeInterval(4 * 3600))
+        let sd = s.day("claude", noon)
+        check("History: a day keeps its highest session and counts its session windows",
+              near(sd?.peakSession, 35) && sd?.sessions == 2 && sd?.hitLimit == false)
+        s.record("claude", account: "a", limits: week(13, resets: weekEnd, session: 99.6, sessionReset: r1.addingTimeInterval(5 * 3600)), at: noon.addingTimeInterval(5 * 3600))
+        check("History: a limit that runs out marks the day", s.day("claude", noon)?.hitLimit == true && s.day("claude", noon)?.fill == 1)
+
+        // Tiers and water (an even day of a week is 100/7 ≈ 14.3).
+        check("History: Light, Moderate and Heavy days",
+              DayUsage(used: 5).tier == .light && DayUsage(used: 12).tier == .moderate
+              && DayUsage(used: 22).tier == .heavy && DayUsage(used: 1, hitLimit: true).tier == .heavy
+              && DayUsage().tier == .none && DayUsage(used: 10.7).tier == .light && DayUsage(used: 10.8).tier == .moderate)
+        check("History: water height is used / (1.75 × an even day), between 12% and full",
+              abs(DayUsage(used: 12.5).fill - 0.5) < 0.001 && abs(DayUsage(used: 0.5).fill - 0.12) < 0.001
+              && DayUsage(used: 40).fill == 1 && DayUsage().fill == 0)
+
+        // Months, pruning and removing.
+        let mh = UsageHistory(file: nil)
+        mh.fillSample("claude")
+        let months = mh.months("claude")
+        check("History: the month menu offers this month and the months before it, at most 6, newest first",
+              months.first == UsageHistory.monthStart(Date()) && months.last == UsageHistory.monthStart(mh.apps["claude"]!.since!)
+              && months.count <= 6 && months == months.sorted(by: >))
+        let summary = mh.summary("claude", month: Date())
+        check("History: This month counts active days, the average and the heaviest day",
+              summary.activeDays > 0 && summary.averageDay > 0 && summary.heaviest != nil)
+        mh.remove("claude")
+        check("History: removing an app removes its history", mh.apps["claude"] == nil)
+        let old = UsageHistory(file: nil)
+        let longAgo = cal.date(byAdding: .month, value: -8, to: Date())!
+        old.record("claude", account: "a", limits: week(10, resets: nil), at: longAgo)
+        old.record("claude", account: "a", limits: week(12, resets: nil), at: longAgo.addingTimeInterval(600))
+        old.record("claude", account: "a", limits: week(14, resets: nil), at: Date())
+        check("History: days older than 6 months are pruned", old.day("claude", longAgo) == nil && old.day("claude", Date()) != nil)
+        check("History: sample data never goes into a saved diary",
+              { let saved = UsageHistory(file: URL(fileURLWithPath: "/dev/null/never")); saved.fillSample("claude"); return saved.apps.isEmpty }())
+        check("History: previews and sample stores keep it in memory only", !Store.preview(apps: ["claude": 50]).history.savesToDisk)
+        check("History: the file lives in Application Support under the app's bundle id",
+              UsageHistory.defaultFile.path.hasSuffix("Library/Application Support/\(Bundle.main.bundleIdentifier ?? "TAB")/usage-history.json"))
+        check("History: day keys follow the local calendar", UsageHistory.key(noon) == "2030-01-08")
+
+        // The calendar's tanks: each day's lowest balance per limit (estimates and older readings ignored).
+        check("History: a day keeps its lowest weekly balance", near(h.day("claude", noon)?.lowestLeft(.limit), 84))
+        check("History: a day keeps its lowest session balance", near(s.day("claude", noon)?.lowestLeft(.sessions), 0.4)
+              && near(s.day("claude", noon)?.lowestLeft(.limit), 87))
+        check("History: a watched day with no use is a full tank", DayUsage().tankLeft(.limit) == 100 && DayUsage().tankLeft(.sessions) == 100)
+        check("History: a day with use but no saved balance has no reading",
+              DayUsage(used: 4).tankLeft(.limit) == nil
+              && DayUsage(estimated: true, tokens: TokenCounts(input: 50)).tankLeft(.limit) == nil
+              && DayUsage(estimated: true, tokens: TokenCounts(input: 50)).tankLeft(.sessions) == nil)
+        check("History: older days' session peak gives their lowest session balance",
+              near(DayUsage(used: 4, peakSession: 30).tankLeft(.sessions), 70))
+        let oldJSON = #"{"claude":{"days":{"2030-01-08":{"used":3,"peakSession":20,"sessionWindows":[],"hitLimit":false,"window":"Week"}}}}"#
+        check("History: files saved before balances keep loading", {
+            guard let a = try? JSONDecoder().decode([String: AppHistory].self, from: Data(oldJSON.utf8)),
+                  let d = a["claude"]?.days["2030-01-08"] else { return false }
+            return d.lowest == nil && d.lowestLeft(.limit) == nil && near(d.lowestLeft(.sessions), 80)
+        }())
+        let ms = UsageHistory(file: nil); ms.fillSample("claude")
+        check("History: This month finds the lowest day", ms.summary("claude", month: Date()).lowestDay != nil)
+
+        // A calendar day and a main tank at the same % left draw the same pixels: blue, yellow and red,
+        // in Light and Dark Mode. Sampled deep in the water and high in the tint above it, away
+        // from the logo and the day number.
+        for scheme in [ColorScheme.light, .dark] {
+            for pct in [80.0, 30.0, 20.0] {
+                let lvl = Store.level(pct, red: 25, yellow: 40)
+                let tile = LiquidDot(glyph: nil, symbol: "", pct: pct, liquid: Palette.water(lvl), size: DayCell.size,
+                                     flowing: false, glyphScale: 0.01, tintedTank: true)
+                let day = DayCell(day: 24, left: pct, level: lvl)
+                let a = pixels(tile.environment(\.colorScheme, scheme)), b = pixels(day.environment(\.colorScheme, scheme))
+                check("Calendar day matches the main tank at \(Int(pct))% (\(scheme == .dark ? "Dark" : "Light"))",
+                      a?.count == 2 && a == b)
+            }
+        }
+
+        // Plans.
+        check("Plans: Claude tiers map to Max and Ultra, a bare \"max\" asks",
+              PlanCatalog.candidates(app: "claude", reported: "default_claude_max_5x").map(\.id) == ["claude.max"]
+              && PlanCatalog.candidates(app: "claude", reported: "default_claude_max_20x").map(\.id) == ["claude.ultra"]
+              && PlanCatalog.candidates(app: "claude", reported: "claude_max").count == 2
+              && PlanCatalog.candidates(app: "claude", reported: "max").count == 2
+              && PlanCatalog.candidates(app: "claude", reported: "pro").map(\.id) == ["claude.pro"]
+              && PlanCatalog.candidates(app: "claude", reported: "claude_team").isEmpty
+              && PlanCatalog.candidates(app: "claude", reported: "claude_enterprise").isEmpty)
+        check("Plans: ChatGPT plus and prolite map, a bare \"pro\" asks",
+              PlanCatalog.candidates(app: "codex", reported: "plus").map(\.id) == ["codex.plus"]
+              && PlanCatalog.candidates(app: "codex", reported: "prolite").map(\.id) == ["codex.pro100"]
+              && PlanCatalog.candidates(app: "codex", reported: "pro").count == 3
+              && PlanCatalog.candidates(app: "codex", reported: "team").isEmpty)
+        check("Plans: odd or missing plan values never crash and ask instead",
+              PlanCatalog.candidates(app: "claude", reported: nil).isEmpty && PlanCatalog.candidates(app: "codex", reported: "").isEmpty
+              && PlanCatalog.candidates(app: "codex", reported: "x\u{0}y").isEmpty && PlanCatalog.plans("cursor").isEmpty)
+        check("Plans: current names (Max and Ultra, not Max 5x and 20x)",
+              PlanCatalog.plans("claude").map(\.name) == ["Free", "Pro", "Max", "Ultra"]
+              && PlanCatalog.plan("claude.ultra")?.noSessionLimit == true)
+
+        // Plan check.
+        let sc = UsageHistory(file: nil); sc.fillSample("claude")
+        let claudeAdvice = PlanAdvice.make(app: "claude", history: sc)
+        check("Plan check: the sample Max user is told Pro saves 80%",
+              claudeAdvice.verdict == .switchDown(to: PlanCatalog.plan("claude.pro")!, savePercent: 80)
+              && claudeAdvice.useLabel == "Very low use")
+        check("Plan check: what you get for what you pay ($14 of $100 on Max, $14 of $20 on Pro)",
+              Int(claudeAdvice.dollarsUsed.rounded()) == 14
+              && claudeAdvice.projected(PlanCatalog.plan("claude.pro")!).map { Int(($0.usual * 20 / 100).rounded()) } == 14)
+        let sg = UsageHistory(file: nil); sg.fillSample("codex")
+        let gptAdvice = PlanAdvice.make(app: "codex", history: sg)
+        check("Plan check: the sample Plus user is a good fit", gptAdvice.verdict == .goodFit && gptAdvice.useLabel == "Good use")
+        let fresh = UsageHistory(file: nil)
+        fresh.record("claude", account: "a", limits: week(5, resets: weekEnd), at: noon)
+        check("Plan check waits for two weeks of history",
+              PlanAdvice.make(app: "claude", history: fresh, now: noon).verdict == .needsHistory(days: 1))
+        let unknown = UsageHistory(file: nil); unknown.fillSample("claude"); unknown.notePlan("claude", reported: "claude_max")
+        check("Plan check asks when the plan could be Max or Ultra", PlanAdvice.make(app: "claude", history: unknown).verdict == .unknownPlan)
+        unknown.choosePlan("claude", planID: "claude.max")
+        check("Plan check: the person's own pick wins", PlanAdvice.make(app: "claude", history: unknown).current?.id == "claude.max")
+        let team = UsageHistory(file: nil); team.fillSample("claude"); team.notePlan("claude", reported: "claude_team")
+        check("Plan check doesn't compare team plans", PlanAdvice.make(app: "claude", history: team).verdict == .notCompared)
+        // Running out on Pro: three weeks that fill the weekly limit, and a 5-hour limit that ran
+        // out on 3 more days (6 in all). Plan check suggests the cheapest bigger plan that fits (Max).
+        let heavy = UsageHistory(file: nil)
+        let start = cal.date(from: DateComponents(year: 2030, month: 3, day: 4))!
+        var lastDay = start
+        for i in 0..<21 {
+            let day = cal.date(byAdding: .day, value: i, to: start)!
+            let reset = cal.date(byAdding: .day, value: (i / 7 + 1) * 7, to: start)!
+            let base = Double(i % 7) * 16
+            let ranOut = i % 7 == 3
+            heavy.record("claude", account: "a", limits: week(base, resets: reset), at: day.addingTimeInterval(9 * 3600))
+            heavy.record("claude", account: "a", limits: week(base + 16, resets: reset, session: ranOut ? 100 : 40,
+                                                              sessionReset: day.addingTimeInterval(20 * 3600)), at: day.addingTimeInterval(18 * 3600))
+            lastDay = day.addingTimeInterval(19 * 3600)
+        }
+        heavy.notePlan("claude", reported: "claude_pro")
+        let up = PlanAdvice.make(app: "claude", history: heavy, now: lastDay)
+        check("Plan check: running out suggests the cheapest bigger plan that fits",
+              { if case .switchUp(let p, let days) = up.verdict { return p.id == "claude.max" && days == 6 }; return false }()
+              && up.busiestWeek >= 95 && up.useLabel == "Near the limit")
+        let freePlans = PlanCatalog.plans("codex").filter { $0.weekly == nil }.map(\.id)
+        check("Plan check never suggests plans with unpublished limits", freePlans == ["codex.free", "codex.go", "codex.pro100", "codex.pro200", "codex.pro500"]
+              && !PlanAdvice(current: PlanCatalog.plan("codex.plus"), verdict: .goodFit, usualWeek: 1, busiestWeek: 1).fits(PlanCatalog.plan("codex.free")!))
+        check("Plan check use labels", PlanAdvice(current: nil, verdict: .goodFit, usualWeek: 24).useLabel == "Very low use"
+              && PlanAdvice(current: nil, verdict: .goodFit, usualWeek: 59).useLabel == "Good use"
+              && PlanAdvice(current: nil, verdict: .goodFit, usualWeek: 84).useLabel == "Heavy use"
+              && PlanAdvice(current: nil, verdict: .goodFit, usualWeek: 85).useLabel == "Near the limit")
+    }
+
+    /// Past activity from local logs (v5.1), on small fixture logs in a temporary folder: a reply
+    /// split over two lines, a reply repeated by a resumed session, a broken line, a day boundary
+    /// in a time zone ahead of UTC, a second import, and a day TAB tracked live. Nothing here
+    /// touches the real logs or the real history.
+    private static func importChecks() {
+        let fm = FileManager.default
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tab-selftest-import-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        let cal = Calendar.current
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let today = cal.startOfDay(for: Date())
+        // Day A at 12:00 and 23:30, day B at 00:30, local time: an hour apart, two days.
+        let dayA = cal.date(byAdding: .day, value: -10, to: today)!
+        let aNoon = dayA.addingTimeInterval(12 * 3600), aLate = dayA.addingTimeInterval(23.5 * 3600)
+        let bEarly = cal.date(byAdding: .day, value: 1, to: dayA)!.addingTimeInterval(0.5 * 3600)
+        let keyA = HistoryImport.dayKey(aLate), keyB = HistoryImport.dayKey(bEarly)
+        func json(_ o: [String: Any]) -> String {
+            String(data: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), encoding: .utf8)!
+        }
+        func write(_ lines: [String], _ path: String) {
+            let u = tmp.appendingPathComponent(path)
+            try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? (lines.joined(separator: "\n") + "\n").write(to: u, atomically: true, encoding: .utf8)
+        }
+
+        // Claude Code.
+        func reply(_ id: String, _ at: Date, session: String, input: Int, output: Int, write w: Int = 0, read r: Int = 0,
+                   model: String = "claude-opus-5-5", text: String = "a reply") -> String {
+            json(["type": "assistant", "timestamp": iso.string(from: at), "sessionId": session, "requestId": "req_" + id,
+                  "uuid": UUID().uuidString,
+                  "message": ["id": "msg_" + id, "model": model, "role": "assistant",
+                              "content": [["type": "text", "text": text]],
+                              "usage": ["input_tokens": input, "output_tokens": output,
+                                        "cache_creation_input_tokens": w, "cache_read_input_tokens": r] as [String: Any]] as [String: Any]])
+        }
+        let r1 = reply("1", aLate, session: "s1", input: 100, output: 50, write: 1000, read: 10000, text: "first block")
+        let r1b = reply("1", aLate, session: "s1", input: 100, output: 50, write: 1000, read: 10000, text: "second block")
+        let longAgo = cal.date(byAdding: .month, value: -9, to: today)!
+        write([json(["type": "user", "timestamp": iso.string(from: aLate), "message": ["content": "what's my usage?"]]),
+               r1, r1b,
+               reply("2", bEarly, session: "s1", input: 200, output: 100),
+               "{\"type\":\"assistant\",\"usage\": broken",
+               reply("syn", bEarly, session: "s1", input: 0, output: 0, model: "<synthetic>"),
+               reply("old", longAgo, session: "s1", input: 9999, output: 9999)],
+              "claude/projects/-Users-x-proj/s1.jsonl")
+        // A resumed session copies reply 1 into its own file, then adds reply 3.
+        write([r1, reply("3", aNoon, session: "s2", input: 10, output: 10, model: "claude-sonnet-4-6")],
+              "claude/projects/-Users-x-proj/s2.jsonl")
+        let claudeRoot = tmp.appendingPathComponent("claude/projects")
+        let c = HistoryImport.readClaude(root: claudeRoot)
+        let a = c.days[keyA], b = c.days[keyB]
+        check("Import: Claude Code replies split over lines and repeated by a resumed session count once",
+              a?.tokens == TokenCounts(input: 110, output: 60, cacheWrite: 1000, cacheRead: 10000) && a?.logSessions == 2)
+        check("Import: Claude Code days follow this Mac's time zone (23:30 and 00:30 are two days)",
+              keyA != keyB && b?.tokens == TokenCounts(input: 200, output: 100, cacheWrite: 0, cacheRead: 0) && b?.logSessions == 1)
+        check("Import: broken lines, \"<synthetic>\" replies, user text and days older than 6 months are skipped",
+              c.days.count == 2 && c.report.files == 2 && c.report.unreadableFiles == 0)
+        check("Import: a day's model is the one with the most tokens, and every day is marked estimated",
+              a?.model == "claude-opus-5-5" && a?.isEstimated == true && b?.isEstimated == true && a?.knowsPercent == false)
+        // The same moments in Tokyo (UTC+9), where 23:30 and 00:30 local fall on one UTC date.
+        do {
+            var tokyo = Calendar(identifier: .gregorian)
+            tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+            let tDay = tokyo.date(byAdding: .day, value: -10, to: tokyo.startOfDay(for: Date()))!
+            let late = tDay.addingTimeInterval(23.5 * 3600), early = tDay.addingTimeInterval(24.5 * 3600)
+            write([reply("t1", late, session: "t", input: 1, output: 1), reply("t2", early, session: "t", input: 2, output: 2)],
+                  "tokyo/projects/p/t.jsonl")
+            HistoryImport.zoneForTests = tokyo.timeZone
+            let t = HistoryImport.readClaude(root: tmp.appendingPathComponent("tokyo/projects"))
+            let k1 = HistoryImport.dayKey(late), k2 = HistoryImport.dayKey(early)
+            HistoryImport.zoneForTests = nil
+            var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+            check("Import: days are local days, even when two of them share a UTC date (Tokyo)",
+                  utc.isDate(late, inSameDayAs: early) && k1 != k2 && t.days[k1]?.tokens?.input == 1 && t.days[k2]?.tokens?.input == 2)
+        }
+        let tiny = HistoryImport.readClaude(root: claudeRoot, chunk: 7)
+        check("Import: reading in small chunks gives the same days", tiny.days == c.days)
+
+        // Codex.
+        let reset = Date(timeIntervalSince1970: (bEarly.timeIntervalSince1970 / 60).rounded() * 60 + 3 * 86400)
+        func tokenCount(_ at: Date, total: (Int, Int, Int), last: (Int, Int, Int), week: Double) -> String {
+            json(["timestamp": iso.string(from: at), "type": "event_msg",
+                  "payload": ["type": "token_count",
+                              "info": ["total_token_usage": ["input_tokens": total.0, "cached_input_tokens": total.1, "output_tokens": total.2],
+                                       "last_token_usage": ["input_tokens": last.0, "cached_input_tokens": last.1, "output_tokens": last.2]] as [String: Any],
+                              "rate_limits": ["primary": ["used_percent": 5, "window_minutes": 300] as [String: Any],
+                                              "secondary": ["used_percent": week, "window_minutes": 10080,
+                                                            "resets_at": reset.timeIntervalSince1970] as [String: Any]]] as [String: Any]])
+        }
+        let meta = json(["timestamp": iso.string(from: aLate), "type": "session_meta", "payload": ["id": "sess-1", "cwd": "/x"]])
+        let ctx = json(["timestamp": iso.string(from: aLate), "type": "turn_context", "payload": ["model": "gpt-5-codex"]])
+        let e1 = tokenCount(aLate, total: (1000, 400, 100), last: (1000, 400, 100), week: 20)
+        let e2 = tokenCount(bEarly, total: (1500, 600, 150), last: (500, 200, 50), week: 30)
+        write([meta, ctx, e1, e1, json(["type": "response_item", "payload": ["content": "token_count in a message"]]), e2],
+              "codex/sessions/2030/01/01/rollout-a.jsonl")
+        write([meta, e2], "codex/archived_sessions/rollout-a-copy.jsonl")   // the same session again
+        write(["compressed"], "codex/sessions/2030/01/02/rollout-b.jsonl.zst")
+        var report = ImportReport(app: "codex", folder: "")
+        let codexRoots = [tmp.appendingPathComponent("codex/sessions"), tmp.appendingPathComponent("codex/archived_sessions")]
+        let files = HistoryImport.logFiles(in: codexRoots, since: HistoryImport.cutoff(now: Date()), report: &report)
+        let times = HistoryImport.Timestamps()
+        let events = files.flatMap { HistoryImport.codexEvents($0, times: times) ?? [] }
+        let x = HistoryImport.codexDays(events)
+        check("Import: Codex running totals count once per session, even repeated or in an archived copy",
+              x[keyA]?.tokens == TokenCounts(input: 600, output: 100, cacheWrite: 0, cacheRead: 400)
+              && x[keyB]?.tokens == TokenCounts(input: 300, output: 50, cacheWrite: 0, cacheRead: 200)
+              && x[keyA]?.logSessions == 1 && x[keyA]?.model == "gpt-5-codex")
+        check("Import: Codex limits in the logs give the day's share, through the live rules",
+              x[keyB].map { abs($0.used - 10) < 0.01 && $0.percentFromLogs == true && $0.knowsPercent } == true
+              && x[keyA]?.used == 0)
+        check("Import: compressed Codex files are counted as skipped, not read", report.compressedSkipped == 1 && files.count == 2)
+
+        // Merging: estimated, never over a live day or today, and the same twice.
+        let h = UsageHistory(file: nil)
+        let liveAt = cal.date(byAdding: .day, value: -3, to: today)!.addingTimeInterval(10 * 3600)
+        func week(_ used: Double) -> [UsageLimit] { [UsageLimit(kind: .long, label: "Week", percentLeft: 100 - used, resetsAt: liveAt.addingTimeInterval(4 * 86400))] }
+        h.record("claude", account: "a", limits: week(10), at: liveAt)
+        h.record("claude", account: "a", limits: week(14), at: liveAt.addingTimeInterval(600))
+        let liveKey = HistoryImport.dayKey(liveAt), todayKey = HistoryImport.dayKey(Date())
+        let liveBefore = h.apps["claude"]?.days[liveKey]
+        var incoming = c.days
+        incoming[liveKey] = DayUsage(tokens: TokenCounts(input: 5))
+        incoming[todayKey] = DayUsage(tokens: TokenCounts(input: 5))
+        let first = h.mergeEstimated("claude", days: incoming)
+        let afterFirst = h.apps["claude"]
+        let second = h.mergeEstimated("claude", days: incoming)
+        check("Import: a day TAB tracked live, and today, are never touched",
+              h.apps["claude"]?.days[liveKey] == liveBefore && liveBefore?.isEstimated == false && h.apps["claude"]?.days[todayKey] == nil)
+        check("Import: running it again changes nothing", first == 2 && second == 0
+              && h.apps["claude"]?.days == afterFirst?.days && h.apps["claude"]?.estimatedSince == afterFirst?.estimatedSince)
+        _ = h.mergeEstimated("claude", days: [keyB: c.days[keyB]!])
+        check("Import: a day whose log was deleted since stays", h.day("claude", aLate) != nil)
+        check("Import: estimated days count toward the history's first day and its months",
+              h.firstDay("claude").map { HistoryImport.dayKey($0) } == keyA && h.daysRecorded("claude") >= 11)
+        check("Import: an empty import of an app with no history adds nothing", { let e = UsageHistory(file: nil); e.mergeEstimated("x", days: [:]); return e.apps.isEmpty }())
+
+        // Levels for days with tokens only: against the person's own typical day.
+        let t100 = DayUsage(estimated: true, tokens: TokenCounts(input: 100))
+        check("Import: token days are Light, Moderate or Heavy against a typical day",
+              DayUsage(estimated: true, tokens: TokenCounts(input: 50)).tier(typical: 100) == .light
+              && t100.tier(typical: 100) == .moderate
+              && DayUsage(estimated: true, tokens: TokenCounts(input: 200)).tier(typical: 100) == .heavy
+              && abs(t100.fill(typical: 100) - 1 / 1.75) < 0.001 && t100.tier(typical: nil) == .light
+              && TokenCounts(input: 10, output: 5, cacheWrite: 5, cacheRead: 100).weighted == 30)
+        check("Import: a day estimated from tokens shows no share of the limit, and This month doesn't average it",
+              { let s = h.summary("claude", month: aLate); return s.activeDays >= 1 && (s.knownDays == 0 || HistoryImport.dayKey(aLate).prefix(7) == liveKey.prefix(7)) }())
+
+        // Plan check: token-only weeks never pass for a share of the plan.
+        let pc = UsageHistory(file: nil)
+        var many: [String: DayUsage] = [:]
+        for i in 1...25 { many[HistoryImport.dayKey(cal.date(byAdding: .day, value: -i, to: today)!.addingTimeInterval(12 * 3600))] = DayUsage(tokens: TokenCounts(input: 1000)) }
+        pc.mergeEstimated("claude", days: many)
+        pc.notePlan("claude", reported: "default_claude_max_5x")
+        check("Plan check counts estimated days toward two weeks, then waits for TAB's own readings",
+              pc.daysRecorded("claude") >= 14 && PlanAdvice.make(app: "claude", history: pc).verdict == .needsReadings(days: 0))
+        let pg = UsageHistory(file: nil)
+        var gpt: [String: DayUsage] = [:]
+        for i in 1...25 { gpt[HistoryImport.dayKey(cal.date(byAdding: .day, value: -i, to: today)!.addingTimeInterval(12 * 3600))] = DayUsage(used: 8, percentFromLogs: true) }
+        pg.mergeEstimated("codex", days: gpt)
+        check("Plan check uses Codex days whose logs had the share of the limit", pg.weeklyTotals("codex").count >= 3)
+
+        // Messages: never silent.
+        let missing = HistoryImport.readClaude(root: tmp.appendingPathComponent("nothing-here"))
+        check("Import: no logs says so", missing.report.folderMissing && missing.report.message.hasPrefix("No Claude Code logs"))
+        let locked = tmp.appendingPathComponent("locked")
+        try? fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        let noAccess = HistoryImport.readClaude(root: locked)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+        check("Import: a folder TAB can't read says so", noAccess.report.folderUnreadable && noAccess.report.message.hasPrefix("TAB couldn't read"))
+        check("Import: sample stores never read anyone's logs", {
+            let st = Store.historyPreview()
+            var ran = true
+            let sem = DispatchSemaphore(value: 0)
+            Task { ran = !(await st.importPastActivity()).isEmpty; sem.signal() }
+            while sem.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return !ran
+        }())
+    }
+
     /// `TAB --snapshots <folder>` saves pictures of the main screens so the design can be
     /// checked against Figma without a person taking screenshots.
     static func snapshots(to dir: String) {
@@ -598,6 +1019,43 @@ enum SelfTest {
         let yellow = Store.preview(apps: ["claude": 32, "codex": 88, "cursor": 70])
         let red = Store.preview(apps: ["claude": 62, "codex": 8])
         shot(PopoverView(store: yellow, openSettings: {}, openConnect: { _, _ in }), NSSize(width: 340, height: 470), "dev-popover-yellow")
+
+        // Usage history (v5), drawn on the Figma's day so they compare with docs/usage-history/figma/popovers-2x.
+        func tall<V: View>(_ v: V) -> NSSize {
+            NSSize(width: 340, height: ceil(NSHostingView(rootView: v.frame(width: 340)).fittingSize.height))
+        }
+        let today = Store.figmaToday
+        let nov24 = Calendar.current.date(byAdding: .day, value: -5, to: today)!
+        let nov19 = Calendar.current.date(byAdding: .day, value: -10, to: today)!
+        let hist = Store.historyPreview()
+        let entry = PopoverView(store: hist, openSettings: {}, openConnect: { _, _ in })
+        shot(entry, NSSize(width: 340, height: 400), "v5-14-popover-usage-history-button")
+        for light in [false, true] {
+            let tag = light ? "-light" : ""
+            let claude = UsageHistoryPage(store: hist, back: {}, startApp: "claude", now: today, selected: nov24)
+            shot(claude, tall(claude), "v5-15-usage-history-claude" + tag, light: light)
+            let gpt = UsageHistoryPage(store: hist, back: {}, startApp: "codex", now: today, selected: nov24)
+            shot(gpt, tall(gpt), "v5-15-usage-history-chatgpt" + tag, light: light)
+            let hover = UsageHistoryPage(store: hist, back: {}, startApp: "claude", now: today, selected: nov24, hovered: nov19)
+            shot(hover, tall(hover), "v5-15-usage-history-claude-hovering-a-day" + tag, light: light)
+            let plans = PlansPage(store: hist, history: hist.history, app: "claude", now: today, back: {})
+            shot(plans, tall(plans), "v5-17-claude-plans" + tag, light: light)
+        }
+        // The tooltip on the top row and at both sides, and the plans page for ChatGPT.
+        for (n, d) in [("top-left", 28), ("top-right", 23), ("bottom-left", 0)] {
+            let day = Calendar.current.date(byAdding: .day, value: -d, to: today)!
+            let v = UsageHistoryPage(store: hist, back: {}, startApp: "codex", now: today, selected: nov24, hovered: day)
+            shot(v, tall(v), "v5-15-tooltip-" + n)
+        }
+        // Past activity (v5.1): live days, then days estimated from Claude Code's logs.
+        let past = Store.pastActivityPreview()
+        let estDay = Calendar.current.date(byAdding: .day, value: -13, to: today)!
+        let pastPage = UsageHistoryPage(store: past, back: {}, startApp: "claude", now: today, selected: estDay,
+                                        hovered: Calendar.current.date(byAdding: .day, value: -8, to: today)!)
+        shot(pastPage, tall(pastPage), "v5.1-past-activity")
+        shot(pastPage, tall(pastPage), "v5.1-past-activity-light", light: true)
+        let gptPlans = PlansPage(store: hist, history: hist.history, app: "codex", now: today, back: {})
+        shot(gptPlans, tall(gptPlans), "v5-17-chatgpt-plans")
         shot(PopoverView(store: red, openSettings: {}, openConnect: { _, _ in }), NSSize(width: 340, height: 470), "dev-popover-red")
         shot(DetailView(store: yellow, id: "claude", back: {}), NSSize(width: 340, height: 440), "dev-detail")
         shot(DetailView(store: yellow, id: "cursor", back: {}), NSSize(width: 340, height: 440), "dev-detail-monthly")
@@ -780,6 +1238,21 @@ enum SelfTest {
         host.layoutSubtreeIfNeeded()
         let s = host.fittingSize
         return s.width > 10 && s.height > 10
+    }
+
+    /// Colors at two spots of a round tank: deep in the water and high in the tint above it.
+    private static func pixels<V: View>(_ v: V) -> [String]? {
+        let r = ImageRenderer(content: v)
+        r.scale = 2
+        guard let cg = r.cgImage else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        let w = rep.pixelsWide, hgt = rep.pixelsHigh
+        return [0.93, 0.08].compactMap { y in
+            rep.colorAt(x: w / 2, y: Int(Double(hgt) * y)).map { c in
+                let s = c.usingColorSpace(.sRGB) ?? c
+                return String(format: "%.3f %.3f %.3f %.3f", s.redComponent, s.greenComponent, s.blueComponent, s.alphaComponent)
+            }
+        }
     }
 
     private static func render<V: View>(_ v: V) -> Bool {

@@ -12,11 +12,23 @@ struct PopoverView: View {
     /// Snapshots and previews: open on this tip (1 to 4) or on Add app.
     var startTip = 0
     var startAdding = false
+
+    init(store: Store, openSettings: @escaping () -> Void, openConnect: @escaping (AIApp, Bool) -> Void,
+         startTip: Int = 0, startAdding: Bool = false, startHistory: Bool = false) {
+        self.store = store
+        self.openSettings = openSettings
+        self.openConnect = openConnect
+        self.startTip = startTip
+        self.startAdding = startAdding
+        _showingHistory = State(initialValue: startHistory)
+    }
     @State private var detailID: String? = nil
     @State private var adding = false
     /// Every page's own height, measured, so the popover can glide between them.
     @State private var pageHeight: CGFloat = 300
     @State private var feedback = false
+    /// Usage history (v5), pushed in like an app's detail page.
+    @State private var showingHistory: Bool
     /// First-open tips (v4): 1 to 3 point at the tabs, 4 at Add app. 0 when not showing.
     @State private var tip = 0
     @State private var tabsFrame: CGRect = .zero
@@ -42,6 +54,10 @@ struct PopoverView: View {
             } else if adding {
                 AddAppPage(store: store, back: { withAnimation(Motion.morph) { adding = false } },
                            connect: { app in openConnect(app, false) })
+                    .modifier(MeasureHeight())
+                    .transition(pushed)
+            } else if showingHistory, !store.connected.isEmpty {
+                UsageHistoryPage(store: store, back: { withAnimation(Motion.morph) { showingHistory = false } })
                     .modifier(MeasureHeight())
                     .transition(pushed)
             } else if let id = detailID, store.connected.contains(id) {
@@ -158,6 +174,15 @@ struct PopoverView: View {
             }
 
             HStack {
+                // Usage history (v5, Figma screen 14): left of Add app, only once an app is connected.
+                if !store.connected.isEmpty {
+                    Button { withAnimation(Motion.morph) { showingHistory = true } } label: {
+                        ButtonText("Usage history", systemImage: "calendar")
+                    }
+                    .secondaryButton()
+                    .help("Day-by-day use and a plan check")
+                    .accessibilityLabel("View usage history")
+                }
                 Spacer()
                 Button { withAnimation(Motion.morph) { adding = true } } label: { ButtonText("Add app", systemImage: "plus") }
                     .secondaryButton()

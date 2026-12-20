@@ -300,6 +300,24 @@ final class StatusItemController: NSObject {
         p.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
     }
 
+    #if DEBUG
+    /// Developer > Usage history (sample): the history page on a sample store, in its own popover.
+    func showHistorySample() {
+        guard isVisibleOnScreen, let b = item.button else { return }
+        let p = NSPopover()
+        p.behavior = .transient
+        p.animates = true
+        let sample = Store.historyPreview(now: Date())
+        let hosting = NSHostingController(rootView: UsageHistoryPage(store: sample, back: { [weak p] in p?.performClose(nil) })
+            .frame(width: 340))
+        hosting.sizingOptions = .preferredContentSize
+        p.contentViewController = hosting
+        introPopover = p
+        placeAnchor(in: b)
+        p.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+    }
+    #endif
+
     /// Right-click (or Control-click) menu on the menu bar icon.
     private func showMenu() {
         guard let b = item.button else { return }

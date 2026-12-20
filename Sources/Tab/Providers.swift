@@ -52,6 +52,14 @@ private func readSmallText(_ url: URL) -> String? {
 
 private func clampLeft(used: Double) -> Double { max(0, min(100, 100 - used)) }
 
+/// A plan name a service reports ("default_claude_max_5x", "plus"), or nil. Only short plain
+/// names are kept, so the history file never holds anything else (v5).
+func planValue(_ v: Any?) -> String? {
+    guard let s = (v as? String)?.trimmingCharacters(in: .whitespaces), (1...40).contains(s.count),
+          s.range(of: #"^[A-Za-z0-9_.\-]+$"#, options: .regularExpression) != nil else { return nil }
+    return s.lowercased()
+}
+
 // MARK: Shared helpers
 
 enum JWT {
@@ -376,6 +384,7 @@ struct ClaudeProvider: UsageProvider {
 
     func read(source: String, interactive: Bool) async throws -> Reading {
         let token: String
+        var codePlan: String? = nil
         switch source {
         case "desktop":
             token = try ClaudeDesktop.accessToken(interactive: interactive)
@@ -383,38 +392,71 @@ struct ClaudeProvider: UsageProvider {
             let cred = try loadCode(interactive: interactive)
             if cred.expired { throw ProviderError.expired("Open Claude Code once, then TAB can check it again.") }
             token = cred.accessToken
+            codePlan = Self.codePlan(cred.document)   // Claude Code's own sign-in says its plan too (v5)
         default:
             let r = try await fetchWithToken(interactive: interactive)
-            return Reading(limits: r.limits, email: await Self.email(token: r.token))
+            let p = await Self.profile(token: r.token)
+            return Reading(limits: r.limits, email: p.email, plan: p.plan)
         }
         do {
             let limits = try await Self.usage(token: token)
-            return Reading(limits: limits, email: await Self.email(token: token))
+            let p = await Self.profile(token: token)
+            return Reading(limits: limits, email: p.email, plan: p.plan ?? codePlan)
         } catch ProviderError.http(401) {
             throw ProviderError.expired("Open Claude Code or the Claude app once, then TAB can check it again.")
         }
     }
 
-    /// Emails already looked up, by a hash of the token, so the profile is asked once per sign-in.
-    private static var emails: [String: String] = [:]
-    private static let emailLock = NSLock()
+    /// Profiles already read, by a hash of the token, so the profile is asked once per sign-in.
+    private static var profiles: [String: (email: String?, plan: String?)] = [:]
+    private static let profileLock = NSLock()
 
-    /// The account's email from Claude's OAuth profile, sent only to api.anthropic.com. Kept in
-    /// memory only and never logged. Nil if the profile can't be read; usage still shows.
-    static func email(token: String) async -> String? {
-        guard let token = headerSafe(token) else { return nil }
+    private static func cachedProfile(_ key: String) -> (email: String?, plan: String?)? {
+        profileLock.lock(); defer { profileLock.unlock() }
+        return profiles[key]
+    }
+
+    private static func cacheProfile(_ key: String, _ p: (email: String?, plan: String?)) {
+        profileLock.lock(); defer { profileLock.unlock() }
+        profiles[key] = p
+    }
+
+    /// The account's email and plan from Claude's OAuth profile, sent only to api.anthropic.com.
+    /// TAB already asked it for the email; the plan comes from the same reply (v5). Kept in memory
+    /// only and never logged. Nil values if the profile can't be read; usage still shows.
+    static func profile(token: String) async -> (email: String?, plan: String?) {
+        guard let token = headerSafe(token) else { return (nil, nil) }
         let key = SHA256.hash(data: Data(token.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        emailLock.lock(); let known = emails[key]; emailLock.unlock()
-        if let known { return known }
+        if let known = cachedProfile(key) { return known }
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/profile")!)
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, resp) = try? await HTTP.raw(req, provider: "claude-profile", host: "api.anthropic.com", log: false),
-              resp.statusCode == 200, let o = try? JSONSerialization.jsonObject(with: data),
-              let e = cleanEmail(J.dig(o, "account", "email") ?? J.dig(o, "account", "email_address")) else { return nil }
-        emailLock.lock(); emails[key] = e; emailLock.unlock()
-        return e
+              resp.statusCode == 200, let o = try? JSONSerialization.jsonObject(with: data) else { return (nil, nil) }
+        let p = parseProfile(o)
+        if p.email != nil || p.plan != nil { cacheProfile(key, p) }
+        return p
+    }
+
+    static func email(token: String) async -> String? { await profile(token: token).email }
+
+    /// Email and plan from a profile reply. The plan prefers `organization.rate_limit_tier`
+    /// ("default_claude_max_5x"), the only field that tells Max from Ultra. These fields are
+    /// undocumented: anything odd gives nil, and Plan check asks the person instead.
+    static func parseProfile(_ o: Any) -> (email: String?, plan: String?) {
+        let email = cleanEmail(J.dig(o, "account", "email") ?? J.dig(o, "account", "email_address"))
+        var plan = planValue(J.dig(o, "organization", "rate_limit_tier")) ?? planValue(J.dig(o, "organization", "organization_type"))
+        if plan == nil {
+            if (J.dig(o, "account", "has_claude_max") as? Bool) == true { plan = "claude_max" }
+            else if (J.dig(o, "account", "has_claude_pro") as? Bool) == true { plan = "claude_pro" }
+        }
+        return (email, plan)
+    }
+
+    /// Claude Code's credential: `claudeAiOauth.rateLimitTier`, then `subscriptionType`.
+    static func codePlan(_ doc: [String: Any]) -> String? {
+        planValue(J.dig(doc, "claudeAiOauth", "rateLimitTier")) ?? planValue(J.dig(doc, "claudeAiOauth", "subscriptionType"))
     }
 
     func fetch(interactive: Bool) async throws -> [UsageLimit] {
@@ -692,8 +734,9 @@ struct CodexProvider: UsageProvider {
         // Read only: TAB never renews Codex's sign-in, which could sign the person out of Codex
         // (security review M1). Codex renews it itself; its local session files cover the gap.
         do {
-            let limits = try await usage(access: access, account: headerSafe(tokens["account_id"] as? String, max: 128))
-            return Reading(limits: limits, email: email)
+            let r = try await usage(access: access, account: headerSafe(tokens["account_id"] as? String, max: 128))
+            // The plan (v5): the usage reply's `plan_type`, else the id token's `chatgpt_plan_type`.
+            return Reading(limits: r.limits, email: email, plan: r.plan ?? Self.plan(claims: claims))
         } catch ProviderError.http(401) {
             throw ProviderError.expired("Open Codex once, then TAB can check it again.")
         }
@@ -724,7 +767,7 @@ struct CodexProvider: UsageProvider {
         throw ProviderError.notSignedIn("Open Codex and sign in, then try again.")
     }
 
-    private func usage(access: String, account: String?) async throws -> [UsageLimit] {
+    private func usage(access: String, account: String?) async throws -> (limits: [UsageLimit], plan: String?) {
         guard let access = headerSafe(access) else { throw ProviderError.notSignedIn("Open Codex and sign in, then try again.") }
         var req = URLRequest(url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!)
         req.setValue("Bearer " + access, forHTTPHeaderField: "Authorization")
@@ -732,7 +775,18 @@ struct CodexProvider: UsageProvider {
         let r = try await HTTP.json(req, provider: id)
         let limits = Self.limits(from: J.find(r, keys: ["rate_limit", "rate_limits"]) ?? r, base: Date())
         if limits.isEmpty { throw ProviderError.format("Codex") }
-        return limits
+        return (limits, Self.plan(usage: r))
+    }
+
+    /// `plan_type` at the top of the wham/usage reply ("plus", "prolite", "pro"). Undocumented:
+    /// anything odd gives nil, and Plan check asks the person instead.
+    static func plan(usage r: Any) -> String? {
+        planValue(J.dig(r, "plan_type")) ?? planValue(J.find(r, keys: ["plan_type"]))
+    }
+
+    /// The id token's `https://api.openai.com/auth` → `chatgpt_plan_type`, already decoded for the email.
+    static func plan(claims: [String: Any]?) -> String? {
+        planValue(J.dig(claims ?? [:], "https://api.openai.com/auth", "chatgpt_plan_type"))
     }
 
     /// Shared by the network reading and the local session file reading.

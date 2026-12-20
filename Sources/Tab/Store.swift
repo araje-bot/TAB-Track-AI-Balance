@@ -58,7 +58,13 @@ final class Store: ObservableObject {
         get { yellowAt }
         set { setLevels(red: min(redAt, newValue - Self.levelGap), yellow: newValue) }
     }
-    @Published var connected: [String] { didSet { defaults.set(connected, forKey: "connected"); updateAlerts() } }
+    @Published var connected: [String] {
+        didSet {
+            defaults.set(connected, forKey: "connected"); updateAlerts()
+            // A newly connected Claude or ChatGPT gets its past activity from local logs (v5.1).
+            if connected.contains(where: { !oldValue.contains($0) }) { Task { await autoImportPastActivity() } }
+        }
+    }
 
     /// Every app's sign-ins, top one first (v4). Saved without anything secret: an id, the email
     /// shown in TAB, which sign-in it reads, and its place in the order.
@@ -68,6 +74,21 @@ final class Store: ObservableObject {
     /// The latest numbers for each account, by app and account id. `snapshots` holds the account in use.
     @Published var accountSnapshots: [String: [String: ProviderSnapshot]] = [:]
     @Published var accountErrors: [String: [String: String]] = [:]
+    /// The plan each account last reported (v5), by app and account id. Memory only.
+    var accountPlans: [String: [String: String]] = [:]
+
+    /// Usage history (v5): what each app used per day, built from the readings above. Only the real
+    /// store saves it; previews, sample stores and the self-test keep it in memory. Same test as
+    /// `onboardingDone` (`defaults === .standard`), so a preview never creates the shared store.
+    /// The last import of past activity per app (v5.1), for Settings and the history page.
+    @Published var pastActivity: [String: ImportReport] = [:]
+    @Published var importingPastActivity = false
+    var pastActivityImported: [String] {
+        get { defaults.stringArray(forKey: "pastActivityImported") ?? [] }
+        set { defaults.set(newValue, forKey: "pastActivityImported") }
+    }
+
+    lazy var history = UsageHistory(file: (defaults === UserDefaults.standard && !Store.isPreview) ? UsageHistory.defaultFile : nil)
 
     /// The four first-open tips in the popover (v4) were shown once.
     @Published var tipsSeen: Bool { didSet { defaults.set(tipsSeen, forKey: "tipsSeen") } }
@@ -389,6 +410,10 @@ final class Store: ObservableObject {
         accountSnapshots[id] = nil
         accountErrors[id] = nil
         snapshots[id] = nil
+        accountPlans[id] = nil
+        pastActivity[id] = nil
+        pastActivityImported.removeAll { $0 == id }   // connecting it again imports again
+        history.remove(id)   // removing an app removes its history too (v5)
         errors[id] = nil
         needsApproval.remove(id)
         if id == "claude" { ClaudeDesktop.forget() }
@@ -519,7 +544,7 @@ final class Store: ObservableObject {
             if accs.count <= 1 {
                 let acc = accs.first ?? Account(id: "auto", email: nil, source: "auto", order: 0)
                 let r = try await p.read(source: acc.source, interactive: interactive)
-                setReading(id, account: acc.id, limits: r.limits, at: Date(), email: r.email)
+                setReading(id, account: acc.id, limits: r.limits, at: Date(), email: r.email, plan: r.plan)
             } else {
                 try await refreshAccounts(id, provider: p, accounts: accs, interactive: interactive)
             }

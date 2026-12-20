@@ -82,6 +82,9 @@ struct Account: Codable, Identifiable, Hashable {
 struct Reading {
     var limits: [UsageLimit]
     var email: String?
+    /// The plan the service reports for this sign-in ("default_claude_max_5x", "plus"). Used by
+    /// Plan check only (v5); never logged. Nil when the service doesn't say.
+    var plan: String? = nil
 }
 
 /// An AI app found on this Mac.
